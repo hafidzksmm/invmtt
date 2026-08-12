@@ -9,6 +9,9 @@ use Illuminate\Support\Collection;
 use App\Imports\ProjekImport;     // <-- pastikan class ini ada: app/Imports/ProjekImport.php
 use App\Exports\ProjekExport;     // <-- optional, jika Anda memakai export class
 use Maatwebsite\Excel\Excel as ExcelWriter;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
+use App\Models\DeleteRequest;
 
 class proyekController extends Controller
 {
@@ -38,7 +41,7 @@ public function reorder(Request $request)
 {
     $request->validate([
         'nama_barang' => 'required|string|max:255',
-        'jumlah' => 'required|integer|min:1',
+        'jumlah' => 'required|integer|min:0',
         'lokasi' => 'required|string|max:255',
     ]);
 
@@ -72,7 +75,7 @@ public function reorder(Request $request)
 {
     $request->validate([
         'nama_barang' => 'required|string|max:255',
-        'jumlah' => 'required|integer|min:1',
+        'jumlah' => 'required|integer|min:0',
         'lokasi' => 'required|string|max:255',
     ]);
 
@@ -101,15 +104,51 @@ public function reorder(Request $request)
     /**
      * Hapus data
      */
+/**
+     * Hapus data (DENGAN SISTEM APPROVAL)
+     * - Approver (andi/ridhon/superadmin) -> hapus langsung
+     * - Selain itu (admin biasa)          -> ajukan permintaan hapus ke approver
+     */
     public function destroy($id)
     {
         $inventaris = projek::findOrFail($id);
-        $inventaris->delete();
 
-        return redirect()->back()->with('success', 'Data inventaris berhasil dihapus!');
-    }
+        Log::info('[DELETE PROJEK] destroy dipanggil', [
+            'projek_id' => $id,
+            'user'      => Auth::user()->username,
+            'is_approver' => Auth::user()->isDeleteApprover(),
+        ]);
 
-    /**
+        if (Auth::user()->isDeleteApprover()) {
+
+            Log::info('[DELETE PROJEK] user adalah approver, hapus langsung');
+
+            $inventaris->delete();
+
+            return redirect()->back()->with('success', 'Data inventaris berhasil dihapus!');
+        }
+
+        $existing = DeleteRequest::where('model_type', projek::class)
+            ->where('model_id', $inventaris->id)
+            ->where('status', 'pending')
+            ->first();
+
+        if ($existing) {
+            Log::info('[DELETE PROJEK] sudah ada request pending, tidak buat baru', ['existing_id' => $existing->id]);
+            return redirect()->back()->with('info', 'Permintaan hapus untuk data ini sudah diajukan, menunggu persetujuan Superadmin.');
+        }
+
+        $new = DeleteRequest::create([
+            'model_type'   => projek::class,
+            'model_id'     => $inventaris->id,
+            'requested_by' => Auth::id(),
+            'status'       => 'pending',
+        ]);
+
+        Log::info('[DELETE PROJEK] request baru dibuat', ['new_id' => $new->id]);
+
+        return redirect()->back()->with('success', 'Permintaan hapus data inventaris project dikirim ke Superadmin.');
+    }    /**
      * Import data dari Excel
      */
     public function import(Request $request)

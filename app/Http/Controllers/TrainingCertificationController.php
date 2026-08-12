@@ -4,9 +4,11 @@ namespace App\Http\Controllers;
 
 use App\Models\TrainingProvider;
 use App\Models\TrainingCertificate;
+use App\Models\DeleteRequest;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
-
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
 class TrainingCertificationController extends Controller
 {
     /**
@@ -77,28 +79,64 @@ class TrainingCertificationController extends Controller
     /**
      * HAPUS PENYEDIA SERTIFIKASI (otomatis hapus semua sertifikat & filenya)
      */
+/**
+     * HAPUS PENYEDIA SERTIFIKASI (DENGAN SISTEM APPROVAL)
+     * - Approver (andi/ridhon/superadmin) -> hapus langsung
+     * - Selain itu (admin biasa)          -> ajukan permintaan hapus ke approver
+     */
     public function destroyProvider($id)
     {
         $provider = TrainingProvider::with('certificates')->findOrFail($id);
-        $deletedPosition = $provider->position;
 
-        foreach ($provider->certificates as $cert) {
-            Storage::disk('public')->delete($cert->file_path);
-            $cert->delete();
+        Log::info('[DELETE PROVIDER] destroy dipanggil', [
+            'provider_id' => $id,
+            'user'        => Auth::user()->username,
+            'is_approver' => Auth::user()->isDeleteApprover(),
+        ]);
+
+        if (Auth::user()->isDeleteApprover()) {
+
+            Log::info('[DELETE PROVIDER] user adalah approver, hapus langsung');
+
+            $deletedPosition = $provider->position;
+
+            foreach ($provider->certificates as $cert) {
+                Storage::disk('public')->delete($cert->file_path);
+                $cert->delete();
+            }
+
+            if ($provider->logo_path) {
+                Storage::disk('public')->delete($provider->logo_path);
+            }
+
+            $provider->delete();
+
+            TrainingProvider::where('position', '>', $deletedPosition)->decrement('position');
+
+            return back()->with('success', 'Penyedia sertifikasi berhasil dihapus');
         }
 
-        if ($provider->logo_path) {
-            Storage::disk('public')->delete($provider->logo_path);
+        $existing = DeleteRequest::where('model_type', TrainingProvider::class)
+            ->where('model_id', $provider->id)
+            ->where('status', 'pending')
+            ->first();
+
+        if ($existing) {
+            Log::info('[DELETE PROVIDER] sudah ada request pending', ['existing_id' => $existing->id]);
+            return back()->with('info', 'Permintaan hapus principal ini sudah diajukan, menunggu persetujuan Superadmin.');
         }
 
-        $provider->delete();
+        $new = DeleteRequest::create([
+            'model_type'   => TrainingProvider::class,
+            'model_id'     => $provider->id,
+            'requested_by' => Auth::id(),
+            'status'       => 'pending',
+        ]);
 
-        // rapatkan urutan
-        TrainingProvider::where('position', '>', $deletedPosition)->decrement('position');
+        Log::info('[DELETE PROVIDER] request baru dibuat', ['new_id' => $new->id]);
 
-        return back()->with('success', 'Penyedia sertifikasi berhasil dihapus');
+        return back()->with('success', 'Permintaan hapus principal dikirim ke Superadmin.');
     }
-
     /**
      * REORDER (drag & drop urutan logo vendor)
      */
@@ -119,18 +157,24 @@ class TrainingCertificationController extends Controller
     {
         $provider = TrainingProvider::findOrFail($providerId);
 
+        $pendingCertIds = DeleteRequest::where('model_type', TrainingCertificate::class)
+            ->where('status', 'pending')
+            ->pluck('model_id')
+            ->toArray();
+
         $certificates = TrainingCertificate::where('provider_id', $providerId)
             ->orderByDesc('created_at')
             ->get()
-            ->map(function ($cert) {
+            ->map(function ($cert) use ($pendingCertIds) {
                 return [
-                    'id'           => $cert->id,
-                    'title'        => $cert->title,
-                    'holder_name'  => $cert->holder_name,
-                    'issued_date'  => optional($cert->issued_date)->format('d M Y'),
-                    'expired_date' => optional($cert->expired_date)->format('d M Y'),
-                    'note'         => $cert->note,
-                    'image_url'    => asset('storage/' . $cert->file_path),
+                    'id'             => $cert->id,
+                    'title'          => $cert->title,
+                    'holder_name'    => $cert->holder_name,
+                    'issued_date'    => optional($cert->issued_date)->format('d M Y'),
+                    'expired_date'   => optional($cert->expired_date)->format('d M Y'),
+                    'note'           => $cert->note,
+                    'image_url'      => asset('storage/' . $cert->file_path),
+                    'pending_delete' => in_array($cert->id, $pendingCertIds),
                 ];
             });
 
@@ -142,38 +186,52 @@ class TrainingCertificationController extends Controller
             'certificates' => $certificates,
         ]);
     }
-
     /**
      * UPLOAD SERTIFIKAT BARU (gambar) UNTUK VENDOR TERTENTU
      */
-    public function storeCertificate(Request $request, $providerId)
-    {
-        TrainingProvider::findOrFail($providerId);
+public function storeCertificate(Request $request, $providerId)
+{
+    TrainingProvider::findOrFail($providerId);
 
-        $request->validate([
-            'title'        => 'nullable|string|max:255',
-            'holder_name'  => 'nullable|string|max:255',
-            'issued_date'  => 'nullable|date',
-            'expired_date' => 'nullable|date',
-            'note'         => 'nullable|string',
-            'file'         => 'required|image|max:2048',
+    $request->validate([
+        'title'        => 'nullable|string|max:255',
+        'holder_name'  => 'nullable|string|max:255',
+        'issued_date'  => 'nullable|date',
+        'expired_date' => 'nullable|date',
+        'note'         => 'nullable|string',
+        'file'         => 'required|image|max:3072', // ✅ samakan dengan blade (3MB)
+    ]);
+
+    $path = $request->file('file')->store('training/certificates', 'public');
+
+    $cert = TrainingCertificate::create([
+        'provider_id'  => $providerId,
+        'title'        => $request->title,
+        'holder_name'  => $request->holder_name,
+        'issued_date'  => $request->issued_date,
+        'expired_date' => $request->expired_date,
+        'note'         => $request->note,
+        'file_path'    => $path,
+    ]);
+
+    // ✅ selalu balikin JSON kalau request AJAX/expect JSON (form kamu kirim Accept: application/json)
+    if ($request->expectsJson()) {
+        return response()->json([
+            'success' => true,
+            'message' => 'Sertifikat berhasil diupload',
+            'certificate' => [
+                'id'           => $cert->id,
+                'title'        => $cert->title,
+                'holder_name'  => $cert->holder_name,
+                'issued_date'  => optional($cert->issued_date)->format('d M Y'),
+                'expired_date' => optional($cert->expired_date)->format('d M Y'),
+                'image_url'    => asset('storage/' . $cert->file_path),
+            ],
         ]);
-
-        $path = $request->file('file')->store('training/certificates', 'public');
-
-        TrainingCertificate::create([
-            'provider_id'  => $providerId,
-            'title'        => $request->title,
-            'holder_name'  => $request->holder_name,
-            'issued_date'  => $request->issued_date,
-            'expired_date' => $request->expired_date,
-            'note'         => $request->note,
-            'file_path'    => $path,
-        ]);
-
-        return back()->with('success', 'Sertifikat berhasil diupload');
     }
 
+    return back()->with('success', 'Sertifikat berhasil diupload');
+}
     /**
      * UPDATE DATA SERTIFIKAT (opsional ganti gambar)
      */
@@ -205,17 +263,66 @@ class TrainingCertificationController extends Controller
     /**
      * HAPUS SERTIFIKAT
      */
+/**
+     * HAPUS SERTIFIKAT (DENGAN SISTEM APPROVAL)
+     * - Approver (andi/ridhon/superadmin) -> hapus langsung
+     * - Selain itu (admin biasa)          -> ajukan permintaan hapus ke approver
+     */
     public function destroyCertificate(Request $request, $id)
     {
         $cert = TrainingCertificate::findOrFail($id);
 
-        Storage::disk('public')->delete($cert->file_path);
-        $cert->delete();
+        Log::info('[DELETE CERT] destroy dipanggil', [
+            'cert_id'     => $id,
+            'user'        => Auth::user()->username,
+            'is_approver' => Auth::user()->isDeleteApprover(),
+        ]);
 
-        if ($request->ajax()) {
-            return response()->json(['success' => true]);
+        $wantsJson = $request->ajax() || $request->expectsJson();
+
+        if (Auth::user()->isDeleteApprover()) {
+
+            Storage::disk('public')->delete($cert->file_path);
+            $cert->delete();
+
+            if ($wantsJson) {
+                return response()->json(['success' => true, 'message' => 'Sertifikat berhasil dihapus']);
+            }
+
+            return back()->with('success', 'Sertifikat berhasil dihapus');
         }
 
-        return back()->with('success', 'Sertifikat berhasil dihapus');
+        $existing = DeleteRequest::where('model_type', TrainingCertificate::class)
+            ->where('model_id', $cert->id)
+            ->where('status', 'pending')
+            ->first();
+
+        if ($existing) {
+            if ($wantsJson) {
+                return response()->json([
+                    'success' => false,
+                    'pending' => true,
+                    'message' => 'Permintaan hapus sertifikat ini sudah diajukan, menunggu persetujuan Superadmin.',
+                ]);
+            }
+            return back()->with('info', 'Permintaan hapus sertifikat ini sudah diajukan, menunggu persetujuan Superadmin.');
+        }
+
+        DeleteRequest::create([
+            'model_type'   => TrainingCertificate::class,
+            'model_id'     => $cert->id,
+            'requested_by' => Auth::id(),
+            'status'       => 'pending',
+        ]);
+
+        if ($wantsJson) {
+            return response()->json([
+                'success' => true,
+                'pending' => true,
+                'message' => 'Permintaan hapus sertifikat dikirim ke Superadmin.',
+            ]);
+        }
+
+        return back()->with('success', 'Permintaan hapus sertifikat dikirim ke Superadmin.');
     }
 }

@@ -24,9 +24,18 @@ class User extends Authenticatable
         'role' => 'string',
     ];
 
-    // Gunakan username sebagai key autentikasi
-    public function getAuthIdentifierName()
+    public function isDeleteApprover(): bool
     {
-        return 'username';
+        return in_array($this->username, config('delete_approval.approvers'));
+    }
+
+    public function pendingDeleteRequests()
+    {
+        return \App\Models\DeleteRequest::pending()->latest()->get();
+    }
+
+    public function pendingDeleteRequestsCount(): int
+    {
+        return \App\Models\DeleteRequest::pending()->count();
     }
 }

@@ -1,10 +1,19 @@
 <x-app-layout>
+<x-slot:title>Project Files - MTT</x-slot:title>
+
 @php
     // ✅ true untuk admin ATAU superadmin — dipakai di semua tombol CRUD di halaman ini
     $canManage = auth()->check() && (isAdmin() || auth()->user()->role === 'superadmin');
     // ✅ role 'user' hanya boleh upload Foto Instalasi — tidak Tambah Project, tidak Delete, tidak tipe file lain
     $canUploadInstalasiOnly = auth()->check() && auth()->user()->role === 'user' && !$canManage;
     $canOpenUpload = $canManage || $canUploadInstalasiOnly;
+    // ✅ hanya andi, ridhon, superadmin yang bisa hapus langsung / approve
+    $isDeleteApprover = auth()->check() && auth()->user()->isDeleteApprover();
+    // ✅ id data DO yang masih punya permintaan hapus pending (untuk tampilkan badge, bukan tombol)
+    $pendingDeleteIds = \App\Models\DeleteRequest::where('model_type', \App\Models\DoModel::class)
+        ->where('status', 'pending')
+        ->pluck('model_id')
+        ->toArray();
 @endphp
 
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -80,21 +89,21 @@
 
 
                     <div class="card-body px-0 py-0">
-                        <div class="table-responsive p-3">
-                            <table class="table table-hover align-items-center text-center mb-0">
+                        <div class="table-outer-padding">
+                            <div class="table-responsive table-scroll-wrap">
+                                <table class="table table-hover align-items-center text-center mb-0">
 
                                 <thead class="bg-gray-100">
                                     <tr>
                                         <th rowspan="0"></th>
                                         <th rowspan="2">No</th>
                                         <th rowspan="2">Project</th>
-                                        <th rowspan="2">Vendor</th>
+                                        <th rowspan="2">Client</th>
                                         <th rowspan="2">Tanggal <br>DO</th>
                                         <th rowspan="2">Nomor <br>DO</th>
 
 
-                                    </tr>
-                                    <tr>
+
                                         <th>DO <br>Disti</th>
                                         <th>Tanda <br>Terima</th>
                                         <th>DO <br>Client</th>
@@ -103,8 +112,7 @@
                                         <th>Tanggal <br>BAST</th>
                                         <th>BAST</th>
                                         <th>Foto <br>Instalasi</th>
-                                        <th rowspan="2">Upload <br>File</th>
-                                        <th rowspan="2">Delete</th>
+                                        <th rowspan="2">Aksi</th>
                                     </tr>
                                 </thead>
 
@@ -136,7 +144,7 @@
                                                 ➖
                                             @endif
                                         </td>
-                                        <td>
+                                        <td style="max-width:220px; white-space:normal; word-break:break-word; text-align:left; vertical-align:top;">
                                             @if($canManage)
                                                 {{ $item->nomor_do ?? '-' }}
                                             @else
@@ -144,18 +152,18 @@
                                             @endif
                                         </td>
 
-                                        {{-- DO DISTI (multiple file, sama seperti Tanda Terima) --}}
+{{-- DO DISTI (multiple file, sama seperti Tanda Terima) --}}
                                         <td>
                                         @if($canManage)
                                         @php $doDisti = $item->files->where('type','pdf_do_disti'); @endphp
 
                                         @if($doDisti->count())
 
-                                            <span class="text-success fw-bold"
-                                                style="cursor:pointer;font-size:18px;"
+                                            <span class="fw-bold"
+                                                style="cursor:pointer;"
                                                 data-bs-toggle="modal"
                                                 data-bs-target="#pdfDoDisti{{ $item->id }}">
-                                                ✅ {{ $doDisti->count() }}
+                                                <img src="{{ asset('assets/img/checklist.png') }}" alt="check" width="30" height="30"> {{ $doDisti->count() }}
                                             </span>
 
 
@@ -174,11 +182,11 @@
 
                                         @if($tt->count())
 
-                                            <span class="text-success fw-bold"
-                                                style="cursor:pointer;font-size:18px;"
+                                            <span class="fw-bold"
+                                                style="cursor:pointer;"
                                                 data-bs-toggle="modal"
                                                 data-bs-target="#pdfTandaTerima{{ $item->id }}">
-                                                ✅ {{ $tt->count() }}
+                                                <img src="{{ asset('assets/img/checklist.png') }}" alt="check" width="30" height="30"> {{ $tt->count() }}
                                             </span>
 
 
@@ -194,12 +202,12 @@
                                             @if($canManage)
                                             @if($pdf = $item->files->where('type','pdf_do')->first())
 
-                                                <span class="text-success fw-bold d-block"
-                                                    style="cursor:pointer;font-size:20px;"
+                                                <span class="d-block"
+                                                    style="cursor:pointer;"
                                                     data-bs-toggle="modal"
                                                     data-bs-target="#pdfModal"
                                                     onclick="previewPDF('{{ asset('storage/'.$pdf->file_path) }}')">
-                                                    ✅
+                                                    <img src="{{ asset('assets/img/checklist.png') }}" alt="check" width="30" height="30">
                                                 </span>
 
 
@@ -216,11 +224,11 @@
                                             @if($canManage)
                                             @php $fotoDo = $item->files->where('type','foto_do'); @endphp
                                             @if($fotoDo->count())
-                                                <span class="text-success fw-bold d-block"
-                                                    style="cursor:pointer;font-size:20px;"
+                                                <span class="d-block"
+                                                    style="cursor:pointer;"
                                                     data-bs-toggle="modal"
                                                     data-bs-target="#fotoDo{{ $item->id }}">
-                                                    ✅
+                                                    <img src="{{ asset('assets/img/checklist.png') }}" alt="check" width="30" height="30">
                                                 </span>
                                             @else
                                                 ➖
@@ -244,12 +252,12 @@
                                             @if($canManage)
                                             @if($pdf = $item->files->where('type','pdf_bast')->first())
 
-                                                <span class="text-success fw-bold d-block"
-                                                    style="cursor:pointer;font-size:20px;"
+                                                <span class="d-block"
+                                                    style="cursor:pointer;"
                                                     data-bs-toggle="modal"
                                                     data-bs-target="#pdfModal"
                                                     onclick="previewPDF('{{ asset('storage/'.$pdf->file_path) }}')">
-                                                    ✅
+                                                    <img src="{{ asset('assets/img/checklist.png') }}" alt="check" width="30" height="30">
                                                 </span>
 
 
@@ -265,55 +273,88 @@
                                         <td>
                                             @php $fotoBast = $item->files->where('type','foto_bast'); @endphp
                                             @if($fotoBast->count())
-                                                <span class="text-success fw-bold d-block"
-                                                    style="cursor:pointer;font-size:20px;"
+                                                <span class="d-block"
+                                                    style="cursor:pointer;"
                                                     data-bs-toggle="modal"
                                                     data-bs-target="#fotoBast{{ $item->id }}">
-                                                    ✅
+                                                    <img src="{{ asset('assets/img/checklist.png') }}" alt="check" width="30" height="30">
                                                 </span>
                                             @else
                                                 ➖
                                             @endif
-                                        </td>
-                                        {{-- UPLOAD - ADMIN & SUPERADMIN --}}
-                                        <td>
-                                            @if($canOpenUpload)
-                                                <button class="btn btn-sm btn-primary"
+                                        </td>                                        {{-- UPLOAD - ADMIN & SUPERADMIN --}}
+                                        {{-- ✅ AKSI - UPLOAD & HAPUS DIGABUNG (khusus admin & superadmin) --}}
+                                    <td>
+                                        @if($canManage)
+                                            <div class="dropdown">
+                                                <button class="btn btn-sm btn-outline-secondary "
+                                                        type="button"
+                                                        data-bs-toggle="dropdown"
+                                                        data-bs-strategy="fixed"
+                                                        aria-expanded="false">
+                                                    •••
+                                                </button>
+                                                <ul class="dropdown-menu dropdown-menu-end">
+                                                    <li>
+                                                        <a class="dropdown-item" href="#"
+                                                        data-bs-toggle="modal"
+                                                        data-bs-target="#uploadModal{{ $item->id }}">
+                                                            <i class="bi bi-upload me-2"></i> Upload File
+                                                        </a>
+                                                    </li>
+                                                    <li><hr class="dropdown-divider"></li>
+
+                                                    @if(in_array($item->id, $pendingDeleteIds))
+                                                        <li>
+                                                            <span class="dropdown-item disabled text-warning">
+                                                                🕓 Menunggu Persetujuan
+                                                            </span>
+                                                        </li>
+                                                    @elseif($isDeleteApprover)
+                                                        <li>
+                                                            <a class="dropdown-item text-danger" href="#"
+                                                            onclick="event.preventDefault(); if(confirm('Yakin hapus data ini? Tindakan tidak bisa dibatalkan.')) document.getElementById('deleteForm{{ $item->id }}').submit();">
+                                                                <i class="bi bi-trash me-2"></i> Hapus
+                                                            </a>
+                                                            <form id="deleteForm{{ $item->id }}" method="POST" action="{{ route('do.destroy',$item->id) }}" class="d-none">
+                                                                @csrf @method('DELETE')
+                                                            </form>
+                                                        </li>
+                                                    @else
+                                                        <li>
+                                                            <a class="dropdown-item text-danger" href="#"
+                                                            onclick="event.preventDefault(); if(confirm('Ajukan permintaan hapus data ini ke Superadmin?')) document.getElementById('deleteForm{{ $item->id }}').submit();">
+                                                                <i class="bi bi-send me-2"></i> Ajukan Hapus
+                                                            </a>
+                                                            <form id="deleteForm{{ $item->id }}" method="POST" action="{{ route('do.destroy',$item->id) }}" class="d-none">
+                                                                @csrf @method('DELETE')
+                                                            </form>
+                                                        </li>
+                                                    @endif
+                                                </ul>
+                                            </div>
+                                        @elseif($canUploadInstalasiOnly)
+                                            <button class="btn btn-sm btn-primary"
                                                     data-bs-toggle="modal"
                                                     data-bs-target="#uploadModal{{ $item->id }}">
-                                                    Upload
-                                                </button>
-                                            @else
-                                                ➖
-                                            @endif
-                                        </td>
-                                        {{-- DELETE - ADMIN & SUPERADMIN --}}
-                                        <td>
-                                            @if($canManage)
-                                                <form method="POST"
-                                                      action="{{ route('do.destroy',$item->id) }}">
-                                                    @csrf
-                                                    @method('DELETE')
-                                                    <button class="btn btn-sm btn-danger"
-                                                        onclick="return confirm('Hapus data?')">
-                                                        Delete
-                                                    </button>
-                                                </form>
-                                            @else
-                                                ➖
-                                            @endif
-                                        </td>
+                                                Upload
+                                            </button>
+                                        @else
+                                            ➖
+                                        @endif
+                                    </td>
                                     </tr>
                                 @empty
                                     <tr>
-                                        <td colspan="10" class="text-muted py-4">
+                                        <td colspan="13" class="text-muted py-4">
                                             Belum ada data
                                         </td>
                                     </tr>
                                 @endforelse
                                 </tbody>
 
-                            </table>
+                                </table>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -345,7 +386,7 @@
             <input type="text" name="project"
                 class="form-control mb-3" required>
 
-            <label>Vendor</label>
+            <label>Client</label>
             <input type="text" name="vendor"
                 class="form-control" required>
         </div>
@@ -443,7 +484,7 @@
                 </div>
 @endif
             <small class="text-danger">
-                Maksimal ukuran file 2MB
+                Maksimal ukuran file 3MB
             </small>
             </div>
                         <div class="modal-footer">
@@ -735,16 +776,13 @@ document.querySelectorAll('.file-type').forEach(select => {
         const wrapper = modal.querySelector('.file-wrapper');
         const addBtn = modal.querySelector('.btn-add-file');
 
-        // ================= RESET TAMBAHAN FIELD =================
         wrapper.querySelectorAll('.file-row').forEach((row, i) => {
             if (i > 0) row.remove();
         });
 
-        // kosongkan input pertama
         const firstInput = wrapper.querySelector('.file-row input');
         if (firstInput) firstInput.value = '';
 
-        // ================= LOGIC TYPE =================
 if (this.value === 'pdf_tanda_terima' || this.value === 'pdf_do_disti') {
 
 
@@ -757,8 +795,6 @@ if (this.value === 'pdf_tanda_terima' || this.value === 'pdf_do_disti') {
 
 } else {
 
-    // PDF DO Client & PDF BAST → single only
-
     if (addBtn) addBtn.style.display = 'none';
 }
 
@@ -766,7 +802,6 @@ if (this.value === 'pdf_tanda_terima' || this.value === 'pdf_do_disti') {
 });
 
 
-// ================= TAMBAH FILE =================
 document.addEventListener('click', function (e) {
 
     if (e.target.classList.contains('btn-add-file')) {
@@ -789,7 +824,6 @@ document.addEventListener('click', function (e) {
 });
 
 
-// ================= GLOBAL SEARCH =================
 document.getElementById('globalFilter').addEventListener('keyup', function () {
 
     const value = this.value.toLowerCase();
@@ -810,7 +844,6 @@ document.getElementById('globalFilter').addEventListener('keyup', function () {
 });
 
 
-// ================= PREVIEW PDF =================
 function previewPDF(url) {
     document.getElementById('pdfFrame').src = url;
 }
@@ -818,7 +851,7 @@ function previewPDF(url) {
 $(function () {
 
     $("#sortableTable").sortable({
-        handle: ".drag-handle", // 🔥 hanya bisa drag dari sini
+        handle: ".drag-handle",
         placeholder: "sortable-placeholder",
         update: function () {
 
@@ -851,15 +884,15 @@ document.addEventListener("change", function (e) {
 
     if (e.target.classList.contains("file-input")) {
 
-        let maxSize = 2 * 1024 * 1024; // 2MB
+        let maxSize = 2 * 1024 * 1024;
 
         for (let file of e.target.files) {
 
             if (file.size > maxSize) {
 
-                alert("Ukuran file maksimal 2MB!");
+                alert("Ukuran file maksimal 3MB!");
 
-                e.target.value = ""; // reset input
+                e.target.value = "";
                 return;
             }
         }
@@ -896,7 +929,6 @@ document.addEventListener("click", function (e) {
         .then(response => response.json())
         .then(data => {
 
-            // 🔥 Jika gambar yang dihapus sedang aktif
             if (mainImage && deletedSrc && mainImage.src === deletedSrc) {
 
                 let otherThumb = modal.querySelector(
@@ -912,7 +944,6 @@ document.addEventListener("click", function (e) {
                     otherThumb.classList.add("active");
 
                 } else {
-                    // Kalau tidak ada foto tersisa
                     modal.querySelector(".lightbox-stage")?.remove();
                     modal.querySelector(".lightbox-filmstrip")?.remove();
 
@@ -925,7 +956,6 @@ document.addEventListener("click", function (e) {
 
             thumbnailWrapper.remove();
 
-            // update counter setelah delete
             const filmstrip = modal.querySelector('.lightbox-filmstrip');
             if (filmstrip) {
                 const remainingThumbs = filmstrip.querySelectorAll('.lightbox-thumb');
@@ -940,7 +970,6 @@ document.addEventListener("click", function (e) {
     }
 });
 
-// ================= LIGHTBOX NAVIGATION =================
 function lbGoTo(modalId, index) {
     const modal = document.getElementById(modalId);
     const isDo = modalId.startsWith('fotoDo');
@@ -970,7 +999,6 @@ function lbNav(modalId, dir) {
     lbGoTo(modalId, next);
 }
 
-// Keyboard navigation untuk lightbox yang sedang terbuka
 document.addEventListener('keydown', function (e) {
     const openModal = document.querySelector('.lightbox-modal.show');
     if (!openModal) return;
@@ -979,7 +1007,6 @@ document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') bootstrap.Modal.getInstance(openModal)?.hide();
 });
 
-// Backdrop solid hitam pekat khusus lightbox (biar tidak "tembus pandang")
 document.querySelectorAll('.lightbox-modal').forEach(modalEl => {
     modalEl.addEventListener('show.bs.modal', function () {
         setTimeout(() => {
@@ -990,8 +1017,20 @@ document.querySelectorAll('.lightbox-modal').forEach(modalEl => {
         }, 0);
     });
 });
+
+
 </script>
 <style>
+    .main-content.max-height-vh-100{
+    max-height: none !important;
+    }
+    .main-content.h-100{
+        height: auto !important;
+        min-height: 100vh;
+    }
+    .main-content.overflow-hidden{
+        overflow: visible !important;
+    }
 .sortable-placeholder {
     height: 60px;
     background: #f0f8ff;
@@ -1007,7 +1046,6 @@ document.querySelectorAll('.lightbox-modal').forEach(modalEl => {
     cursor: grabbing;
 }
 
-/* ================= HEADER STYLE (tema sama seperti Aset Jual) ================= */
 :root{
     --header-bg: #FFFFFF;
     --header-border: #ECECEC;
@@ -1073,7 +1111,6 @@ document.querySelectorAll('.lightbox-modal').forEach(modalEl => {
     .btn-icon-nav{ padding:12px; }
 }
 
-/* ================= LIGHTBOX GALLERY (monokrom hitam-putih) ================= */
 .lightbox-modal .modal-dialog{ max-width: 960px; }
 .lightbox-content{
     background: #14161c;
@@ -1182,6 +1219,73 @@ document.querySelectorAll('.lightbox-modal').forEach(modalEl => {
 @media (max-width: 640px){
     .lightbox-image-wrap{ min-height:280px; }
     .lightbox-nav{ width:36px; height:36px; }
+}
+
+/* ================= FREEZE HEADER TABEL SAAT SCROLL ================= */
+.table-outer-padding{
+    padding: 16px;   /* pengganti p-3, tapi di LUAR area scroll */
+}
+.table-scroll-wrap{
+    max-height: 65vh;      /* atur sesuai kebutuhan, misal 600px atau 70vh */
+    overflow-y: auto;
+    overflow-x: auto;
+    padding: 0;
+}
+/* wajib: border-collapse:collapse bawaan Bootstrap bikin sticky render aneh dengan rowspan */
+.table-scroll-wrap table{
+    border-collapse: separate;
+    border-spacing: 0;
+}
+
+/* ===== TINGGI HEADER DIPAKSA TETAP (fixed), TIDAK DIUKUR DINAMIS =====
+   Ini menghindari bug browser saat rowspan dikombinasikan dengan sticky,
+   di mana tinggi baris pertama bisa dihitung ambigu oleh browser. */
+.table-scroll-wrap thead tr:first-child th{
+    height: 52px;
+    box-sizing: border-box;
+    vertical-align: middle;
+    position: sticky;
+    top: 0;
+    z-index: 21;
+    background: #F4F4F4 !important;
+    box-shadow: 0 1px 0 #ECECEC;
+}
+.table-scroll-wrap thead tr:nth-child(2) th{
+    height: 48px;
+    box-sizing: border-box;
+    vertical-align: middle;
+    position: sticky;
+    top: 52px;   /* HARUS SAMA PERSIS dengan height baris pertama di atas */
+    z-index: 20;
+    background: #F4F4F4 !important;
+    box-shadow: 0 1px 0 #ECECEC;
+}
+
+/* sel rowspan (No, Project, Client, dst) otomatis jadi 52+48=100px total tingginya
+   karena membentang 2 baris -> ini normal & sudah benar, tidak perlu diubah */
+.table-scroll-wrap thead th[rowspan]{
+    background: #F4F4F4 !important;
+}
+
+/* Custom scrollbar */
+.table-scroll-wrap::-webkit-scrollbar{
+    width: 8px;
+    height: 8px;
+}
+.table-scroll-wrap::-webkit-scrollbar-track{
+    background: #FAFAFA;
+    border-radius: 8px;
+}
+.table-scroll-wrap::-webkit-scrollbar-thumb{
+    background: var(--header-red);
+    border-radius: 8px;
+}
+.table-scroll-wrap::-webkit-scrollbar-thumb:hover{
+    background: var(--header-red-dark);
+}
+.table-scroll-wrap{
+    scrollbar-width: thin;
+    scrollbar-color: var(--header-red) #FAFAFA;
 }
 </style>
 <script src="https://code.jquery.com/ui/1.13.2/jquery-ui.min.js"></script>

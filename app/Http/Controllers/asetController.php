@@ -4,10 +4,13 @@ namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
 use App\Models\asetjual;
+use App\Models\DeleteRequest;
 use Maatwebsite\Excel\Facades\Excel;
 use Illuminate\Support\Collection;
 use App\Imports\AsetJualImport;
 use Maatwebsite\Excel\Excel as ExcelWriter;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
 
 class asetController extends Controller
 {
@@ -24,10 +27,9 @@ class asetController extends Controller
     {
         $request->validate([
             'nama_barang' => 'required|string|max:255',
-            'qty' => 'required|integer|min:1',
+            'qty' => 'required|integer|min:0',
         ]);
 
-        // Convert PN & SN menjadi array list (per baris)
         $pnRaw = (string) $request->pn;
         $snRaw = (string) $request->sn;
 
@@ -56,10 +58,9 @@ class asetController extends Controller
     {
         $request->validate([
             'nama_barang' => 'required|string|max:255',
-            'qty' => 'required|integer|min:1',
+            'qty' => 'required|integer|min:0',
         ]);
 
-        // Convert PN & SN menjadi array list (per baris)
         $pnRaw = (string) $request->pn;
         $snRaw = (string) $request->sn;
 
@@ -84,14 +85,49 @@ class asetController extends Controller
     }
 
     // ===============================
-    //  DELETE
+    //  DELETE (DENGAN SISTEM APPROVAL)
+    //  - Approver (andi/ridhon/superadmin) -> hapus langsung
+    //  - Selain itu (admin biasa)          -> ajukan permintaan hapus ke approver
     // ===============================
     public function destroy($id)
     {
         $inventaris = asetjual::findOrFail($id);
-        $inventaris->delete();
 
-        return redirect()->back()->with('success', 'Data inventaris berhasil dihapus!');
+        Log::info('[DELETE ASET] destroy dipanggil', [
+            'aset_id' => $id,
+            'user'    => Auth::user()->username,
+            'is_approver' => Auth::user()->isDeleteApprover(),
+        ]);
+
+        if (Auth::user()->isDeleteApprover()) {
+
+            Log::info('[DELETE ASET] user adalah approver, hapus langsung');
+
+            $inventaris->delete();
+
+            return redirect()->back()->with('success', 'Data inventaris berhasil dihapus!');
+        }
+
+        $existing = DeleteRequest::where('model_type', asetjual::class)
+            ->where('model_id', $inventaris->id)
+            ->where('status', 'pending')
+            ->first();
+
+        if ($existing) {
+            Log::info('[DELETE ASET] sudah ada request pending, tidak buat baru', ['existing_id' => $existing->id]);
+            return redirect()->back()->with('info', 'Permintaan hapus untuk data ini sudah diajukan, menunggu persetujuan Superadmin.');
+        }
+
+        $new = DeleteRequest::create([
+            'model_type'   => asetjual::class,
+            'model_id'     => $inventaris->id,
+            'requested_by' => Auth::id(),
+            'status'       => 'pending',
+        ]);
+
+        Log::info('[DELETE ASET] request baru dibuat', ['new_id' => $new->id]);
+
+        return redirect()->back()->with('success', 'Permintaan hapus data aset jual dikirim ke Superadmin.');
     }
 
     // ===============================
@@ -187,17 +223,17 @@ class asetController extends Controller
     }
 
     public function reorder(Request $request)
-{
-    foreach ($request->order as $item) {
+    {
+        foreach ($request->order as $item) {
 
-        asetjual::where('id', $item['id'])
-            ->update(['position' => $item['position']]);
+            asetjual::where('id', $item['id'])
+                ->update(['position' => $item['position']]);
+        }
+
+        return response()->json([
+            'status' => 'success'
+        ]);
     }
-
-    return response()->json([
-        'status' => 'success'
-    ]);
-}
 
     public function search(Request $request)
     {

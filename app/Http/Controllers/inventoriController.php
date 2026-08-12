@@ -4,10 +4,13 @@ namespace App\Http\Controllers;
 
 use Illuminate\Http\Request;
 use App\Models\ws;
+use App\Models\DeleteRequest;
 use Maatwebsite\Excel\Facades\Excel;
 use Illuminate\Support\Collection;
 use App\Imports\InventoriImport;
 use Maatwebsite\Excel\Excel as ExcelWriter;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
 
 class inventoriController extends Controller
 {
@@ -21,7 +24,7 @@ class inventoriController extends Controller
     {
         $request->validate([
             'nama_barang' => 'required|string|max:255',
-            'qty' => 'required|integer|min:1',
+            'qty' => 'required|integer|min:0',
             'lokasi' => 'required|string|max:255',
         ]);
 
@@ -45,42 +48,82 @@ class inventoriController extends Controller
 
         return redirect()->route('view-ws')->with('success', 'Data berhasil ditambahkan.');
     }
-// UPDATE
-public function update(Request $request, $id)
-{
-    $request->validate([
-            'nama_barang' => 'required|string|max:255', 
-            'qty' => 'required|integer|min:1',
+
+    // UPDATE
+    public function update(Request $request, $id)
+    {
+        $request->validate([
+            'nama_barang' => 'required|string|max:255',
+            'qty' => 'required|integer|min:0',
             'lokasi' => 'required|string|max:255',
-    ]);
+        ]);
 
-    $inventaris = ws::findOrFail($id);
+        $inventaris = ws::findOrFail($id);
 
-    $pnRaw = (string) $request->pn;
-    $snRaw = (string) $request->sn;
+        $pnRaw = (string) $request->pn;
+        $snRaw = (string) $request->sn;
 
-    $pnList = $pnRaw === '' ? [] : array_filter(array_map('trim', preg_split("/\r\n|\n|\r/", $pnRaw)));
-    $snList = $snRaw === '' ? [] : array_filter(array_map('trim', preg_split("/\r\n|\n|\r/", $snRaw)));
+        $pnList = $pnRaw === '' ? [] : array_filter(array_map('trim', preg_split("/\r\n|\n|\r/", $pnRaw)));
+        $snList = $snRaw === '' ? [] : array_filter(array_map('trim', preg_split("/\r\n|\n|\r/", $snRaw)));
 
-    $inventaris->update([
-        'pn' => json_encode(array_values($pnList)),
-        'nama_barang' => $request->nama_barang,
-        'merk' => $request->merk,
-        'deskripsi' => $request->deskripsi,
-        'dimensi' => $request->dimensi,
-        'qty' => $request->qty,
-        'lokasi' => $request->lokasi,
-        'sn' => json_encode(array_values($snList)),
-    ]);
+        $inventaris->update([
+            'pn' => json_encode(array_values($pnList)),
+            'nama_barang' => $request->nama_barang,
+            'merk' => $request->merk,
+            'deskripsi' => $request->deskripsi,
+            'dimensi' => $request->dimensi,
+            'qty' => $request->qty,
+            'lokasi' => $request->lokasi,
+            'sn' => json_encode(array_values($snList)),
+        ]);
 
-    return redirect()->back()->with('success', 'Data inventaris berhasil diperbarui!');
-}
+        return redirect()->back()->with('success', 'Data inventaris berhasil diperbarui!');
+    }
+
+    /**
+     * DELETE DATA WS (INVENTORI WORKSHOP)
+     * - Approver (andi/ridhon/superadmin) -> hapus langsung
+     * - Selain itu (admin biasa)          -> ajukan permintaan hapus ke approver
+     */
     public function destroy($id)
     {
         $inventaris = ws::findOrFail($id);
-        $inventaris->delete();
 
-        return redirect()->back()->with('success', 'Data inventaris berhasil dihapus!');
+        Log::info('[DELETE WS] destroy dipanggil', [
+            'ws_id' => $id,
+            'user'  => Auth::user()->username,
+            'is_approver' => Auth::user()->isDeleteApprover(),
+        ]);
+
+        if (Auth::user()->isDeleteApprover()) {
+
+            Log::info('[DELETE WS] user adalah approver, hapus langsung');
+
+            $inventaris->delete();
+
+            return redirect()->back()->with('success', 'Data inventaris berhasil dihapus!');
+        }
+
+        $existing = DeleteRequest::where('model_type', ws::class)
+            ->where('model_id', $inventaris->id)
+            ->where('status', 'pending')
+            ->first();
+
+        if ($existing) {
+            Log::info('[DELETE WS] sudah ada request pending, tidak buat baru', ['existing_id' => $existing->id]);
+            return redirect()->back()->with('info', 'Permintaan hapus untuk data ini sudah diajukan, menunggu persetujuan Superadmin.');
+        }
+
+        $new = DeleteRequest::create([
+            'model_type'   => ws::class,
+            'model_id'     => $inventaris->id,
+            'requested_by' => Auth::id(),
+            'status'       => 'pending',
+        ]);
+
+        Log::info('[DELETE WS] request baru dibuat', ['new_id' => $new->id]);
+
+        return redirect()->back()->with('success', 'Permintaan hapus data inventaris dikirim ke Superadmin.');
     }
 
     public function import(Request $request)

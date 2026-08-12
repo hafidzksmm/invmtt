@@ -1,4 +1,6 @@
 <x-app-layout>
+<x-slot:title>Activity Log</x-slot:title>
+
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 
@@ -54,6 +56,7 @@
                         <option value="deleted" @selected(request('action')==='deleted')>Hapus Data</option>
                         <option value="login" @selected(request('action')==='login')>Login</option>
                         <option value="logout" @selected(request('action')==='logout')>Logout</option>
+                        <option value="login_failed" @selected(request('action')==='login_failed')>Login Gagal</option>
                     </select>
 
                     <select name="model_type" class="search-input" style="min-width:160px;" onchange="this.form.submit()">
@@ -81,7 +84,8 @@
             <div class="p-3">
                 @forelse($logs as $log)
                     @php
-                        $isAuthLog = in_array($log->action, ['login', 'logout']);
+                        // login, logout, dan login_failed semuanya masuk kategori Credentials
+                        $isAuthLog = in_array($log->action, ['login', 'logout', 'login_failed']);
                     @endphp
                     <div class="log-item log-{{ $log->action }}">
                         <div class="log-icon">
@@ -95,6 +99,8 @@
                                 <i class="bi bi-box-arrow-in-right"></i>
                             @elseif($log->action === 'logout')
                                 <i class="bi bi-box-arrow-right"></i>
+                            @elseif($log->action === 'login_failed')
+                                <i class="bi bi-exclamation-triangle-fill"></i>
                             @endif
                         </div>
 
@@ -159,7 +165,6 @@
 
     <x-app.footer />
 </main>
-
 <style>
     :root{
         --bg: #FAFAFA; --surface: #FFFFFF; --border: #ECECEC;
@@ -167,6 +172,7 @@
         --green: #1FA97A; --green-light: #DFF5EC;
         --blue: #2F6FE4; --blue-light: #E6EEFF;
         --purple: #7C5CE0; --purple-light: #ECE6FB;
+        --orange: #E8821A; --orange-light: #FCEBD7;
         --text: #17181A; --muted: #8A8F98;
         --shadow: 0 1px 2px rgba(16,16,16,0.04), 0 8px 24px rgba(16,16,16,0.04);
     }
@@ -222,6 +228,7 @@
     .log-deleted .log-icon{ background:var(--red); }
     .log-login .log-icon{ background:var(--purple); }
     .log-logout .log-icon{ background:var(--purple); }
+    .log-login_failed .log-icon{ background:var(--orange); }
 
     .log-body{ flex:1; min-width:0; }
     .log-top{ display:grid; grid-template-columns: 1fr auto 1fr; align-items:center; gap:10px; margin-bottom:6px; }

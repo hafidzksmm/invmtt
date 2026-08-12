@@ -1,14 +1,19 @@
 <x-app-layout>
+<x-slot:title>Inventory Workshop - MTT</x-slot:title>
 @php
-    // ✅ true untuk admin ATAU superadmin — dipakai di semua tombol CRUD di halaman ini
-    // Dibuat toleran terhadap spasi & kapitalisasi (mis. "Super Admin", "super_admin", "SUPERADMIN")
     $rawRole = auth()->check() ? strtolower(trim(auth()->user()->role ?? '')) : '';
     $canManage = auth()->check() && (
         isAdmin() ||
         in_array($rawRole, ['superadmin', 'super_admin', 'super admin'])
     );
+    // ✅ hanya andi, ridhon, superadmin yang bisa hapus langsung / approve
+    $isDeleteApprover = auth()->check() && auth()->user()->isDeleteApprover();
+    // ✅ id data ws yang masih punya permintaan hapus pending (untuk tampilkan badge, bukan tombol)
+    $pendingDeleteIds = \App\Models\DeleteRequest::where('model_type', \App\Models\ws::class)
+        ->where('status', 'pending')
+        ->pluck('model_id')
+        ->toArray();
 @endphp
-
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 
@@ -94,8 +99,8 @@
                             <div class="modal-body">
 
                                 <div class="mb-3">
-                                    <label for="nama_barang" class="form-label">Nama Barang</label>
-                                    <select id="nama_barang" name="nama_barang" class="form-select">
+                                    <label for="filter_nama_barang" class="form-label">Nama Barang</label>
+                                    <select id="filter_nama_barang" name="nama_barang" class="form-select">
                                         <option value="">-- Pilih Nama Barang --</option>
                                         @foreach ($inventaris->unique('nama_barang') as $item)
                                             <option value="{{ $item->nama_barang }}">{{ $item->nama_barang }}</option>
@@ -104,15 +109,15 @@
                                 </div>
 
                                 <div class="mb-3 d-none" id="merkGroup">
-                                    <label for="merk" class="form-label">Merk</label>
-                                    <select id="merk" name="merk" class="form-select">
+                                    <label for="filter_merk" class="form-label">Merk</label>
+                                    <select id="filter_merk" name="merk" class="form-select">
                                         <option value="">-- Pilih Merk --</option>
                                     </select>
                                 </div>
 
                                 <div class="mb-3 d-none" id="deskripsiGroup">
-                                    <label for="deskripsi" class="form-label">Deskripsi</label>
-                                    <select id="deskripsi" name="deskripsi" class="form-select">
+                                    <label for="filter_deskripsi" class="form-label">Deskripsi</label>
+                                    <select id="filter_deskripsi" name="deskripsi" class="form-select">
                                         <option value="">-- Pilih Deskripsi --</option>
                                     </select>
                                 </div>
@@ -181,24 +186,24 @@
                                         <small class="text-muted">Pisahkan PN dengan enter (1 baris = 1 PN)</small>
                                     </div>
                                     <div class="col-md-6">
-                                        <label for="nama_barang" class="form-label fw-semibold">Nama Barang</label>
-                                        <input type="text" class="form-control" id="nama_barang" name="nama_barang" required>
+                                        <label for="add_nama_barang" class="form-label fw-semibold">Nama Barang</label>
+                                        <input type="text" class="form-control" id="add_nama_barang" name="nama_barang" required>
                                     </div>
                                     <div class="col-md-6">
-                                        <label for="merk" class="form-label fw-semibold">Merk</label>
-                                        <input type="text" class="form-control" id="merk" name="merk">
+                                        <label for="add_merk" class="form-label fw-semibold">Merk</label>
+                                        <input type="text" class="form-control" id="add_merk" name="merk">
                                     </div>
                                     <div class="col-md-6">
-                                        <label for="deskripsi" class="form-label fw-semibold">Deskripsi</label>
-                                        <input type="text" class="form-control" id="deskripsi" name="deskripsi">
+                                        <label for="add_deskripsi" class="form-label fw-semibold">Deskripsi</label>
+                                        <input type="text" class="form-control" id="add_deskripsi" name="deskripsi">
                                     </div>
                                     <div class="col-md-6">
-                                        <label for="dimensi" class="form-label fw-semibold">Dimensi</label>
-                                        <input type="text" class="form-control" id="dimensi" name="dimensi">
+                                        <label for="add_dimensi" class="form-label fw-semibold">Dimensi</label>
+                                        <input type="text" class="form-control" id="add_dimensi" name="dimensi">
                                     </div>
                                     <div class="col-md-4">
-                                        <label for="qty" class="form-label fw-semibold">Quantity (QTY)</label>
-                                        <input type="number" class="form-control" id="qty" name="qty" min="1" required>
+                                        <label for="add_qty" class="form-label fw-semibold">Quantity (QTY)</label>
+                                        <input type="number" class="form-control" id="add_qty" name="qty" min="0" required>
                                     </div>
                                     <div class="col-md-4">
                                         <label class="form-label fw-semibold">Serial No (SN)</label>
@@ -206,9 +211,9 @@
                                         <small class="text-muted">Pisahkan SN dengan enter (1 baris = 1 SN)</small>
                                     </div>
                                     <div class="col-md-4">
-                                        <label for="lokasi" class="form-label fw-semibold">Lokasi</label>
+                                        <label for="add_lokasi" class="form-label fw-semibold">Lokasi</label>
                                         <div class="d-flex gap-2">
-                                            <input type="text" class="form-control" id="lokasi" name="lokasi" required>
+                                            <input type="text" class="form-control" id="add_lokasi" name="lokasi" required>
                                             <button type="submit" class="btn-pill btn-pill-red flex-shrink-0" title="Simpan">
                                                 <i class="bi bi-save"></i> Simpan
                                             </button>
@@ -229,8 +234,9 @@
             @endif
 
             <!-- TABEL -->
-            <div class="table-responsive p-3">
-                <table id="dataTable" class="table table-hover align-items-center text-center mb-0">
+            <div class="table-outer-padding">
+                <div class="table-responsive table-scroll-wrap">
+                    <table id="dataTable" class="table table-hover align-items-center text-center mb-0">
                     <thead>
                         <tr>
                             <th>No</th>
@@ -250,10 +256,10 @@
                         @forelse ($inventaris as $index => $item)
                             <tr>
                                 <td>{{ $index + 1 }}</td>
-                                <td class="text-wrap">
+                                <td class="text-wrap" style="font-size: 0.75rem; line-height: 1.3; word-break: break-word; overflow-wrap: break-word;">
                                     @php $pns = json_decode($item->pn ?? '[]', true); @endphp
                                     @if (is_array($pns))
-                                        <ul class="ps-3 mb-0">
+                                        <ul class="ps-3 mb-0" style="padding-left: 1rem;">
                                             @foreach ($pns as $pn)
                                                 <li>{{ $pn }}</li>
                                             @endforeach
@@ -267,10 +273,10 @@
                                 <td class="text-wrap">{{ $item->deskripsi ?? '' }}</td>
                                 <td class="text-wrap">{{ $item->dimensi ?? '' }}</td>
                                 <td>{{ $item->qty }}</td>
-                                <td class="text-wrap">
+                                <td class="text-wrap" style="font-size: 0.75rem; line-height: 1.3; word-break: break-word; overflow-wrap: break-word;">
                                     @php $sns = json_decode($item->sn ?? '[]', true); @endphp
                                     @if (is_array($sns))
-                                        <ul class="ps-3 mb-0">
+                                        <ul class="ps-3 mb-0" style="padding-left: 1rem;">
                                             @foreach ($sns as $sn)
                                                 <li>{{ $sn }}</li>
                                             @endforeach
@@ -282,24 +288,38 @@
                                 <td class="text-wrap">{{ $item->lokasi }}</td>
                                 <td>{{ $item->created_at->format('d/m/Y') }}</td>
                                 <td>
-                                    {{-- ✅ EDIT & HAPUS - ADMIN & SUPERADMIN --}}
+                                    {{-- ✅ EDIT - ADMIN & SUPERADMIN --}}
                                     @if($canManage)
                                         <button type="button" class="btn-pill btn-pill-outline btn-sm-pill" data-bs-toggle="modal" data-bs-target="#editModal{{ $item->id }}">
                                             <i class="bi bi-pencil-square"></i> Edit
                                         </button>
+                                    @endif
 
+                                    {{-- ✅ HAPUS - DENGAN SISTEM APPROVAL --}}
+                                    @if(in_array($item->id, $pendingDeleteIds))
+                                        <span class="badge bg-warning text-dark" style="white-space:nowrap;">
+                                            🕓 Menunggu Persetujuan
+                                        </span>
+                                    @elseif($isDeleteApprover)
                                         <form action="{{ route('ws.hapus', $item->id) }}" method="POST" style="display:inline-block;">
                                             @csrf
                                             @method('DELETE')
-                                            <button type="submit" class="btn-pill btn-pill-red btn-sm-pill" onclick="return confirm('Yakin ingin menghapus data ini?')">
+                                            <button type="submit" class="btn-pill btn-pill-red btn-sm-pill" onclick="return confirm('Yakin hapus data ini? Tindakan tidak bisa dibatalkan.')">
                                                 <i class="bi bi-trash"></i> Hapus
+                                            </button>
+                                        </form>
+                                    @elseif($canManage)
+                                        <form action="{{ route('ws.hapus', $item->id) }}" method="POST" style="display:inline-block;">
+                                            @csrf
+                                            @method('DELETE')
+                                            <button type="submit" class="btn-pill btn-pill-outline btn-sm-pill" onclick="return confirm('Ajukan permintaan hapus data ini ke Superadmin?')">
+                                                <i class="bi bi-send"></i> Ajukan Hapus
                                             </button>
                                         </form>
                                     @else
                                         <span class="text-muted text-sm">Tidak ada akses</span>
                                     @endif
-
-                                    {{-- ✅ MODAL EDIT - ADMIN & SUPERADMIN --}}
+                                                                        {{-- ✅ MODAL EDIT - ADMIN & SUPERADMIN --}}
                                     @if($canManage)
                                     <!-- Modal Edit -->
                                     <div class="modal fade" id="editModal{{ $item->id }}" tabindex="-1" aria-labelledby="editModalLabel{{ $item->id }}" aria-hidden="true">
@@ -329,24 +349,24 @@
                                                                 <small class="text-muted">Pisahkan PN dengan enter (1 baris = 1 PN)</small>
                                                             </div>
                                                             <div class="col-md-6">
-                                                                <label for="nama_barang" class="form-label fw-semibold">Nama Barang</label>
-                                                                <input type="text" class="form-control" id="nama_barang" name="nama_barang" value="{{ $item->nama_barang }}" required>
+                                                                <label for="edit_nama_barang_{{ $item->id }}" class="form-label fw-semibold">Nama Barang</label>
+                                                                <input type="text" class="form-control" id="edit_nama_barang_{{ $item->id }}" name="nama_barang" value="{{ $item->nama_barang }}" required>
                                                             </div>
                                                             <div class="col-md-6">
-                                                                <label for="merk" class="form-label fw-semibold">Merk</label>
-                                                                <input type="text" class="form-control" id="merk" name="merk" value="{{ $item->merk }}">
+                                                                <label for="edit_merk_{{ $item->id }}" class="form-label fw-semibold">Merk</label>
+                                                                <input type="text" class="form-control" id="edit_merk_{{ $item->id }}" name="merk" value="{{ $item->merk }}">
                                                             </div>
                                                             <div class="col-md-6">
-                                                                <label for="deskripsi" class="form-label fw-semibold">Deskripsi</label>
-                                                                <input type="text" class="form-control" id="deskripsi" name="deskripsi" value="{{ $item->deskripsi }}">
+                                                                <label for="edit_deskripsi_{{ $item->id }}" class="form-label fw-semibold">Deskripsi</label>
+                                                                <input type="text" class="form-control" id="edit_deskripsi_{{ $item->id }}" name="deskripsi" value="{{ $item->deskripsi }}">
                                                             </div>
                                                             <div class="col-md-6">
-                                                                <label for="dimensi" class="form-label fw-semibold">Dimensi</label>
-                                                                <input type="text" class="form-control" id="dimensi" name="dimensi" value="{{ $item->dimensi }}">
+                                                                <label for="edit_dimensi_{{ $item->id }}" class="form-label fw-semibold">Dimensi</label>
+                                                                <input type="text" class="form-control" id="edit_dimensi_{{ $item->id }}" name="dimensi" value="{{ $item->dimensi }}">
                                                             </div>
                                                             <div class="col-md-4">
-                                                                <label for="qty" class="form-label fw-semibold">Quantity (QTY)</label>
-                                                                <input type="number" class="form-control" id="qty" name="qty" min="1" value="{{ $item->qty }}" required>
+                                                                <label for="edit_qty_{{ $item->id }}" class="form-label fw-semibold">Quantity (QTY)</label>
+                                                                <input type="number" class="form-control" id="edit_qty_{{ $item->id }}" name="qty" min="1" value="{{ $item->qty }}" required>
                                                             </div>
                                                             <div class="col-md-4">
                                                                 <label class="form-label fw-semibold">Serial No (SN)</label>
@@ -354,9 +374,9 @@
                                                                 <small class="text-muted">Pisahkan SN dengan enter (1 baris = 1 SN)</small>
                                                             </div>
                                                             <div class="col-md-4">
-                                                                <label for="lokasi" class="form-label fw-semibold">Lokasi</label>
+                                                                <label for="edit_lokasi_{{ $item->id }}" class="form-label fw-semibold">Lokasi</label>
                                                                 <div class="d-flex gap-2">
-                                                                    <input type="text" class="form-control" id="lokasi" name="lokasi" value="{{ $item->lokasi }}" required>
+                                                                    <input type="text" class="form-control" id="edit_lokasi_{{ $item->id }}" name="lokasi" value="{{ $item->lokasi }}" required>
                                                                     <button type="submit" class="btn-pill btn-pill-red flex-shrink-0" title="Simpan Perubahan">
                                                                         <i class="bi bi-save"></i> Simpan
                                                                     </button>
@@ -384,6 +404,7 @@
                         @endforelse
                     </tbody>
                 </table>
+                </div>
             </div>
         </div>
     </div>
@@ -393,6 +414,55 @@
 
 <!-- 🎨 STYLING — TEMA DASHBOARD (MINIMALIS PUTIH-MERAH) -->
 <style>
+    /* FIX: override batasan tinggi/overflow dari <main> bawaan layout */
+.main-content.max-height-vh-100{
+    max-height: none !important;
+}
+.main-content.h-100{
+    height: auto !important;
+    min-height: 100vh;
+}
+.main-content.overflow-hidden{
+    overflow: visible !important;
+}
+    /* ================= FREEZE HEADER TABEL SAAT SCROLL ================= */
+    .table-outer-padding{
+        padding: 16px;   /* pengganti p-3, tapi di LUAR area scroll */
+    }
+    .table-scroll-wrap{
+        max-height: 65vh;   /* atur sesuai kebutuhan, misal 600px atau 70vh */
+        overflow-y: auto;
+        overflow-x: auto;
+        padding: 0;
+    }
+    .table-scroll-wrap thead th{
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        background: var(--bg) !important;
+        box-shadow: 0 1px 0 var(--border);
+    }
+
+    /* Custom scrollbar */
+    .table-scroll-wrap::-webkit-scrollbar{
+        width: 8px;
+        height: 8px;
+    }
+    .table-scroll-wrap::-webkit-scrollbar-track{
+        background: var(--bg);
+        border-radius: 8px;
+    }
+    .table-scroll-wrap::-webkit-scrollbar-thumb{
+        background: var(--red);
+        border-radius: 8px;
+    }
+    .table-scroll-wrap::-webkit-scrollbar-thumb:hover{
+        background: var(--red-dark);
+    }
+    .table-scroll-wrap{
+        scrollbar-width: thin;
+        scrollbar-color: var(--red) var(--bg);
+    }
     :root{
         --bg: #FAFAFA;
         --surface: #FFFFFF;
@@ -607,15 +677,15 @@
     $(document).ready(function () {
         let wsData = @json($inventaris);
 
-        // Filter dinamis untuk Nama Barang → Merk → Deskripsi
-        $('#nama_barang').on('change', function () {
+        // Filter dinamis untuk Nama Barang → Merk → Deskripsi (di dalam Modal Filter)
+        $('#filter_nama_barang').on('change', function () {
             let selectedBarang = $(this).val();
             if (selectedBarang) {
                 let filtered = wsData.filter(item => item.nama_barang === selectedBarang);
                 let uniqueMerk = [...new Set(filtered.map(item => item.merk).filter(Boolean))];
 
-                $('#merk').empty().append('<option value="">-- Pilih Merk --</option>');
-                uniqueMerk.forEach(m => $('#merk').append(`<option value="${m}">${m}</option>`));
+                $('#filter_merk').empty().append('<option value="">-- Pilih Merk --</option>');
+                uniqueMerk.forEach(m => $('#filter_merk').append(`<option value="${m}">${m}</option>`));
 
                 $('#merkGroup').removeClass('d-none');
                 $('#deskripsiGroup').removeClass('d-none');
@@ -624,42 +694,41 @@
             }
         });
 
-        $('#merk').on('change', function () {
-            let barang = $('#nama_barang').val();
+        $('#filter_merk').on('change', function () {
+            let barang = $('#filter_nama_barang').val();
             let merk = $(this).val();
             if (merk) {
                 let filtered = wsData.filter(item => item.nama_barang === barang && item.merk === merk);
                 let uniqueDeskripsi = [...new Set(filtered.map(item => item.deskripsi).filter(Boolean))];
 
-                $('#deskripsi').empty().append('<option value="">-- Pilih Deskripsi --</option>');
-                uniqueDeskripsi.forEach(d => $('#deskripsi').append(`<option value="${d}">${d}</option>`));
+                $('#filter_deskripsi').empty().append('<option value="">-- Pilih Deskripsi --</option>');
+                uniqueDeskripsi.forEach(d => $('#filter_deskripsi').append(`<option value="${d}">${d}</option>`));
 
                 $('#deskripsiGroup').removeClass('d-none');
             } else {
                 $('#deskripsiGroup').removeClass('d-none');
             }
         });
+    });
 
-        // Fitur Search
-        function searchTable() {
-            let value = $('#searchInput').val().toLowerCase();
-            $('#dataTable tbody tr').filter(function () {
-                $(this).toggle($(this).text().toLowerCase().indexOf(value) > -1);
+    // =========================
+    // 🔍 SEARCH TABEL (vanilla JS, tidak bergantung DataTables)
+    // =========================
+    document.addEventListener('DOMContentLoaded', function () {
+        const searchInput = document.getElementById('searchInput');
+        const table = document.getElementById('dataTable');
+
+        if (searchInput && table) {
+            searchInput.addEventListener('input', function () {
+                const value = this.value.toLowerCase().trim();
+                const rows = table.querySelectorAll('tbody tr');
+
+                rows.forEach(row => {
+                    const text = row.textContent.toLowerCase();
+                    row.style.display = text.includes(value) ? '' : 'none';
+                });
             });
         }
-
-        $('#searchInput').on('keyup', function (e) {
-            if (e.key !== 'Enter') {
-                searchTable();
-            }
-        });
-
-        $('#searchInput').on('keypress', function (e) {
-            if (e.which === 13) {
-                e.preventDefault();
-                searchTable();
-            }
-        });
     });
 
     function addListItem(containerId, inputName) {
@@ -718,5 +787,6 @@
             header.querySelector(".sort-arrow").innerHTML = asc ? "⬆" : "⬇";
         });
     });
+
 </script>
 @endpush

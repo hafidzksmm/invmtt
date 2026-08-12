@@ -1,12 +1,19 @@
 <x-app-layout>
+<x-slot:title>Selling Assets - MTT</x-slot:title>
+
 @php
-    // ✅ true untuk admin ATAU superadmin — dipakai di semua tombol CRUD di halaman ini
-    // Dibuat toleran terhadap spasi & kapitalisasi (mis. "Super Admin", "super_admin", "SUPERADMIN")
     $rawRole = auth()->check() ? strtolower(trim(auth()->user()->role ?? '')) : '';
     $canManage = auth()->check() && (
         isAdmin() ||
         in_array($rawRole, ['superadmin', 'super_admin', 'super admin'])
     );
+    // ✅ hanya andi, ridhon, superadmin yang bisa hapus langsung / approve
+    $isDeleteApprover = auth()->check() && auth()->user()->isDeleteApprover();
+    // ✅ id data aset jual yang masih punya permintaan hapus pending (untuk tampilkan badge, bukan tombol)
+    $pendingDeleteIds = \App\Models\DeleteRequest::where('model_type', \App\Models\asetjual::class)
+        ->where('status', 'pending')
+        ->pluck('model_id')
+        ->toArray();
 @endphp
 
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -215,7 +222,7 @@
                                     </div>
                                     <div class="col-md-6">
                                         <label for="qty" class="form-label fw-semibold">Quantity (QTY)</label>
-                                        <input type="number" class="form-control" id="qty" name="qty" min="1" required>
+                                        <input type="number" class="form-control" id="qty" name="qty" min="0" required>
                                     </div>
                                     <div class="col-md-6">
                                         <label class="form-label fw-semibold">Serial No (SN)</label>
@@ -240,8 +247,9 @@
             @endif
 
             <!-- TABEL -->
-            <div class="table-responsive p-3">
-                <table id="dataTable" class="table table-hover align-items-center text-center mb-0">
+            <div class="table-outer-padding">
+                <div class="table-responsive table-scroll-wrap">
+                    <table id="dataTable" class="table table-hover align-items-center text-center mb-0">
                     <thead>
                         <tr>
                             <th rowspan="0"></th>
@@ -300,23 +308,37 @@
                                 </td>
                                 <td>{{ $item->created_at->format('d/m/Y') }}</td>
                                 <td>
-                                    {{-- ✅ EDIT & HAPUS - ADMIN & SUPERADMIN --}}
+                                    {{-- ✅ EDIT - ADMIN & SUPERADMIN --}}
                                     @if($canManage)
                                         <button type="button" class="btn-pill btn-pill-outline btn-sm-pill" data-bs-toggle="modal" data-bs-target="#editModal{{ $item->id }}">
                                             <i class="bi bi-pencil-square"></i> Edit
                                         </button>
+                                    @endif
 
+                                    {{-- ✅ HAPUS - DENGAN SISTEM APPROVAL --}}
+                                    @if(in_array($item->id, $pendingDeleteIds))
+                                        <span class="badge bg-warning text-dark" style="white-space:nowrap;">
+                                            🕓 Menunggu Persetujuan
+                                        </span>
+                                    @elseif($isDeleteApprover)
                                         <form action="{{ route('aset.hapus', $item->id) }}" method="POST" style="display:inline-block;">
                                             @csrf
                                             @method('DELETE')
-                                            <button type="submit" class="btn-pill btn-pill-red btn-sm-pill" onclick="return confirm('Yakin ingin menghapus data ini?')">
+                                            <button type="submit" class="btn-pill btn-pill-red btn-sm-pill" onclick="return confirm('Yakin hapus data ini? Tindakan tidak bisa dibatalkan.')">
                                                 <i class="bi bi-trash"></i> Hapus
+                                            </button>
+                                        </form>
+                                    @elseif($canManage)
+                                        <form action="{{ route('aset.hapus', $item->id) }}" method="POST" style="display:inline-block;">
+                                            @csrf
+                                            @method('DELETE')
+                                            <button type="submit" class="btn-pill btn-pill-outline btn-sm-pill" onclick="return confirm('Ajukan permintaan hapus data ini ke Superadmin?')">
+                                                <i class="bi bi-send"></i> Ajukan Hapus
                                             </button>
                                         </form>
                                     @else
                                         <span class="text-muted text-sm">Tidak ada akses</span>
                                     @endif
-
                                     {{-- ✅ MODAL EDIT - ADMIN & SUPERADMIN --}}
                                     @if($canManage)
                                     <!-- Modal Edit -->
@@ -368,7 +390,7 @@
                                                             </div>
                                                             <div class="col-md-6">
                                                                 <label for="qty" class="form-label fw-semibold">Quantity (QTY)</label>
-                                                                <input type="number" class="form-control" id="qty" name="qty" min="1" value="{{ $item->qty }}" required>
+                                                                <input type="number" class="form-control" id="qty" name="qty" min="0" value="{{ $item->qty }}" required>
                                                             </div>
                                                             <div class="col-md-6">
                                                                 <label class="form-label fw-semibold">Serial No (SN)</label>
@@ -399,7 +421,8 @@
                             </tr>
                         @endforelse
                     </tbody>
-                </table>
+                    </table>
+                </div>
             </div>
         </div>
     </div>
@@ -409,6 +432,16 @@
 
 <!-- 🎨 STYLING — TEMA DASHBOARD (MINIMALIS PUTIH-MERAH) -->
 <style>
+    .main-content.max-height-vh-100{
+    max-height: none !important;
+    }
+    .main-content.h-100{
+        height: auto !important;
+        min-height: 100vh;
+    }
+    .main-content.overflow-hidden{
+        overflow: visible !important;
+    }
 .drag-handle {
     font-size: 18px;
     user-select: none;
@@ -561,6 +594,50 @@
     #dataTable thead th{ color:var(--text); font-weight:700; font-size:13px; border-bottom:1px solid var(--border) !important; }
     #dataTable tbody td{ font-size:13.5px; color:var(--text); vertical-align:middle; }
     #dataTable tbody tr:hover{ background:var(--red-light); }
+
+    /* ================= FREEZE HEADER TABEL SAAT SCROLL ================= */
+    /* ================= FREEZE HEADER TABEL SAAT SCROLL ================= */
+    .table-outer-padding{
+        padding: 16px;   /* pengganti p-3, tapi di LUAR area scroll */
+    }
+    .table-scroll-wrap{
+        max-height: 65vh;      /* atur sesuai kebutuhan, misal 600px atau 70vh */
+        overflow-y: auto;
+        overflow-x: auto;
+        padding: 0;            /* pastikan tidak ada padding di sini */
+    }
+    .table-scroll-wrap thead th{
+        position: sticky;
+        top: 0;
+        z-index: 20;
+        background: var(--bg) !important;   /* wajib solid, biar teks di bawahnya tidak tembus pandang */
+        box-shadow: 0 1px 0 var(--border);   /* garis pemisah halus saat sudah scroll */
+    }
+    /* biar drag-handle column (kolom kosong pertama) tetap konsisten warnanya */
+    .table-scroll-wrap thead th:first-child{
+        background: var(--bg) !important;
+    }
+
+    /* Custom scrollbar biar konsisten dengan tema modal */
+    .table-scroll-wrap::-webkit-scrollbar{
+        width: 8px;
+        height: 8px;
+    }
+    .table-scroll-wrap::-webkit-scrollbar-track{
+        background: var(--bg);
+        border-radius: 8px;
+    }
+    .table-scroll-wrap::-webkit-scrollbar-thumb{
+        background: var(--red);
+        border-radius: 8px;
+    }
+    .table-scroll-wrap::-webkit-scrollbar-thumb:hover{
+        background: var(--red-dark);
+    }
+    .table-scroll-wrap{
+        scrollbar-width: thin;
+        scrollbar-color: var(--red) var(--bg);
+    }
 
     .sortable-header{ transition: all 0.2s ease; position: relative; padding: 12px !important; cursor:pointer; user-select:none; }
     .sortable-header:hover{ background-color:var(--red-light) !important; }
@@ -889,4 +966,6 @@ $(document).ready(function () {
         items.forEach(i => result.push(i.value));
         document.getElementById(textareaId).value = result.join("\n");
     }
+
+
 </script>
