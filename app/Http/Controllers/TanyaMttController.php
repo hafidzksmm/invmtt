@@ -12,12 +12,71 @@ use App\Models\asetjual;
 use App\Models\DoModel;
 use App\Models\TrainingProvider;
 use App\Models\TrainingCertificate;
+use App\Models\AiDocument;
 
 class TanyaMttController extends Controller
 {
     private const MAX_RESULTS = 8;              // dikurangi dari 15 -> hemat token
     private const FUZZY_MIN_PERCENT = 55;        // ambang batas kemiripan string (0-100)
     private const TABLE_SCAN_LIMIT = 300;        // dikurangi dari 1000 -> hemat resource
+
+    /**
+     * ====================================================================
+     * 🔒 KONTROL AKSES BERBASIS ROLE (RBAC)
+     * ====================================================================
+     * Ini SATU-SATUNYA sumber kebenaran soal modul mana yang boleh diakses
+     * role mana. Mengikuti pola @if role check yang sudah ada di dashboard
+     * (dashboard.blade.php):
+     * - Workshop, Project: admin, superadmin, user (semua role)
+     * - Selling Assets, DO/Project Files: admin, superadmin SAJA
+     * - Training Certification: semua role (tidak ada @if role di blade)
+     * - Activity Log: HANYA superadmin, dan TIDAK PERNAH diekspos lewat
+     *   chat AI sama sekali (tidak ada tool untuk ini, sengaja).
+     *
+     * PENTING: peta akses ini dipakai untuk MEMBLOKIR data di level kode,
+     * bukan cuma diminta lewat prompt ke AI. AI tidak bisa "dibujuk" untuk
+     * bypass ini karena datanya memang tidak pernah ditarik dari DB kalau
+     * role tidak berhak.
+     */
+    private const ROLE_MODULE_ACCESS = [
+        'user' => [
+            'workshop',
+            'project',
+            'training_certificate',
+            'training_provider',
+        ],
+        'admin' => [
+            'workshop',
+            'project',
+            'selling_assets',
+            'do',
+            'training_certificate',
+            'training_provider',
+        ],
+        'superadmin' => [
+            'workshop',
+            'project',
+            'selling_assets',
+            'do',
+            'training_certificate',
+            'training_provider',
+        ],
+    ];
+
+    /**
+     * Modul yang TIDAK PERNAH diekspos lewat Tanya MTT untuk role manapun,
+     * termasuk superadmin. Activity log berisi data sensitif (IP address,
+     * histori perubahan data user lain) - ini bukan untuk chat AI, itu
+     * fitur terpisah dengan halaman & audit trail sendiri di dashboard.
+     */
+    private const NEVER_EXPOSED_VIA_CHAT = ['activity_log'];
+
+    /**
+     * Role user yang sedang chat saat ini. Diisi sekali di awal chat(),
+     * dipakai di semua method lain lewat $this->currentUserRole supaya
+     * tidak perlu oper parameter role ke setiap method satu-satu.
+     */
+    private ?string $currentUserRole = null;
 
     public function chat(Request $request)
     {
@@ -28,23 +87,33 @@ class TanyaMttController extends Controller
         $userMessage = $request->input('message');
         $user = auth()->user();
 
+        // Normalisasi: kalau role user entah kenapa tidak dikenal / null,
+        // default ke role paling terbatas ('user') - fail-safe, bukan fail-open.
+        $this->currentUserRole = in_array($user->role ?? null, array_keys(self::ROLE_MODULE_ACCESS), true)
+            ? $user->role
+            : 'user';
+
         // Dokumentasi cara/prosedur bersifat statis & kecil -> tidak perlu tool-calling.
-        // Deteksi keyword di PHP (deterministik, tidak bisa gagal), lalu suntik langsung
-        // ke system prompt. Ini menghilangkan risiko tool_use_failed untuk pertanyaan
-        // non-data, mengikuti pola buildContext() yang dulu terbukti stabil.
         $featureHelpContext = $this->buildFeatureHelpContext($userMessage);
+
+        // Kasih tau AI secara eksplisit modul apa yang boleh/tidak boleh diakses
+        // role ini, supaya AI bisa jawab dengan sopan tanpa harus coba-coba
+        // manggil tool yang memang sudah tidak ditawarkan.
+        $accessNote = $this->buildAccessNoteForPrompt();
 
         $systemPrompt = <<<PROMPT
 Kamu asisten AI dashboard invmtt (PT Media Touch Technology). Jawab singkat dan gunakan Bahasa Indonesia.
 
 Untuk pertanyaan DATA (nama barang, nama orang, nomor DO, jumlah/total, dll), gunakan tools berikut:
 - search_everything: untuk MENCARI/MENAMPILKAN barang tertentu (bukan untuk menghitung total).
-- get_item_totals: untuk pertanyaan "berapa jumlah/total/stok [nama barang]" yang punya banyak varian
-  (beda panjang, custom vs pabrikan, beda merk, dll). WAJIB pakai tool ini untuk pertanyaan
-  total/jumlah suatu jenis barang, JANGAN pakai search_everything untuk ini karena hasilnya
-  tidak lengkap dan tidak terjumlahkan.
-- get_summary_counts: untuk ringkasan jumlah total SEMUA data per modul (bukan per jenis barang).
-- search_do atau search_certificates: untuk pencarian dengan filter spesifik.
+- get_item_totals: HANYA untuk jumlah unit barang FISIK di Workshop/Project/Selling Assets
+  (misal "jumlah kabel utp", "stok router"). TIDAK BERLAKU untuk Training Certificate, Training
+  Provider, atau DO - itu bukan "barang" dengan varian qty, itu record/dokumen.
+- get_summary_counts: untuk jumlah/total pada level MODUL/KATEGORI, misal "jumlah sertifikat",
+  "total DO", "berapa provider training", "total project". WAJIB pakai ini untuk pertanyaan
+  seperti itu, JANGAN pakai get_item_totals untuk sertifikat/DO/provider karena tool itu tidak
+  mencakup data tersebut sama sekali dan akan selalu balik kosong.
+- search_do atau search_certificates: untuk pencarian dengan filter spesifik (jika tersedia untuk role ini).
 
 Saat menjawab hasil dari get_item_totals, gunakan angka grand_total_qty/total_qty apa adanya -
 JANGAN menjumlahkan ulang manual dari breakdown, karena itu berpotensi salah hitung.
@@ -55,10 +124,34 @@ berdasarkan "Referensi fitur" di bawah ini kalau ada yang relevan.
 Referensi fitur:
 {$featureHelpContext}
 
-Jika hasil pencarian data benar-benar kosong, atau referensi fitur di atas tidak relevan
-dengan pertanyaan, katakan jujur dan minta detail tambahan ke user. Jangan mengarang data.
+{$accessNote}
 
-User: {$user->name} ({$user->role}).
+Activity log / log aktivitas / audit trail TIDAK PERNAH bisa diakses lewat chat ini untuk
+role manapun. Kalau user tanya soal itu, jawab bahwa fitur itu hanya tersedia di halaman
+Activity Log dashboard (khusus superadmin), bukan lewat asisten AI ini.
+
+PENTING - kata seperti "tim MTT", "PT MTT", "perusahaan kita", "kita", "di sini", "di sistem
+ini" itu HANYA KONTEKS, BUKAN kriteria pencarian. Seluruh data di sistem ini memang milik satu
+perusahaan (PT Media Touch Technology) - tidak ada data dari perusahaan/tim lain untuk
+dibandingkan atau difilter. Kalau user menyebut kata-kata itu dalam pertanyaan (misal "jumlah
+sertifikat tim MTT", "total project di perusahaan kita"), ABAIKAN kata-kata itu saat menentukan
+query pencarian atau tool yang dipakai - perlakukan pertanyaannya SAMA PERSIS seperti tanpa kata
+itu (misal "jumlah sertifikat tim MTT" = "jumlah sertifikat" saja). JANGAN memasukkan kata-kata
+itu ke parameter query tool apapun, karena tidak akan pernah cocok dengan data apapun dan
+menyebabkan hasil kosong secara salah.
+
+ATURAN PALING PENTING - JANGAN PERNAH DILANGGAR:
+Kalau hasil tool menunjukkan found:false, count:0, atau data kosong/tidak ditemukan, kamu
+WAJIB bilang jujur ke user bahwa datanya tidak ditemukan/tidak ada. DILARANG KERAS membuat,
+menaksir, atau mengarang angka sendiri dengan alasan apapun (termasuk supaya jawaban terdengar
+membantu) - jawaban yang mengarang angka jauh lebih berbahaya daripada jawaban "tidak tahu".
+Kalau kamu tidak yakin tool mana yang tepat, pertimbangkan pertanyaannya lagi berdasarkan
+penjelasan tool di atas sebelum menjawab - jangan langsung menjawab dari asumsi/pengetahuan umum.
+Kalau hasil kosong tapi pertanyaannya mengandung kata seperti disebut di atas ("tim MTT", dll),
+curigai dulu apakah kata itu yang bikin query jadi gagal match - coba lagi tanpa kata itu sebelum
+menyimpulkan datanya benar-benar tidak ada.
+
+User: {$user->name} ({$this->currentUserRole}).
 PROMPT;
 
         $messages = [
@@ -77,6 +170,64 @@ PROMPT;
         }
     }
 
+    // ========================================================================
+    // 🔒 RBAC HELPERS
+    // ========================================================================
+
+    /**
+     * Modul apa saja yang boleh diakses role user yang sedang chat sekarang.
+     */
+    private function allowedModules(): array
+    {
+        return self::ROLE_MODULE_ACCESS[$this->currentUserRole] ?? [];
+    }
+
+    /**
+     * Cek apakah role saat ini boleh akses modul tertentu. Ini yang dipanggil
+     * berulang kali di berbagai method sebagai gerbang sebelum query ke DB.
+     */
+    private function canAccessModule(string $module): bool
+    {
+        if (in_array($module, self::NEVER_EXPOSED_VIA_CHAT, true)) {
+            return false;
+        }
+        return in_array($module, $this->allowedModules(), true);
+    }
+
+    /**
+     * Bangun teks penjelasan akses untuk disisipkan ke system prompt, supaya
+     * AI tau modul mana yang tersedia/tidak untuk role ini dan bisa jawab
+     * dengan sopan tanpa nyoba-nyoba manggil tool yang tidak ditawarkan.
+     */
+    private function buildAccessNoteForPrompt(): string
+    {
+        $moduleLabels = [
+            'workshop' => 'Workshop (inventaris)',
+            'project' => 'Project (inventory project)',
+            'selling_assets' => 'Selling Assets',
+            'do' => 'DO/Project Files (nomor DO, vendor, dll)',
+            'training_certificate' => 'Training Certificate',
+            'training_provider' => 'Training Provider',
+        ];
+
+        $allowed = $this->allowedModules();
+        $notAllowed = array_diff(array_keys($moduleLabels), $allowed);
+
+        $allowedText = implode(', ', array_map(fn ($m) => $moduleLabels[$m] ?? $m, $allowed));
+        $notAllowedText = implode(', ', array_map(fn ($m) => $moduleLabels[$m] ?? $m, $notAllowed));
+
+        $note = "Role user saat ini ({$this->currentUserRole}) HANYA punya akses ke modul: {$allowedText}.";
+
+        if (!empty($notAllowedText)) {
+            $note .= "\nRole ini TIDAK punya akses ke: {$notAllowedText}. "
+                . "Kalau user tanya data dari modul yang tidak diakses, JANGAN mengarang atau "
+                . "menyebutkan detail apapun dari modul itu - jawab dengan sopan bahwa data tersebut "
+                . "memerlukan akses admin/superadmin, dan sarankan hubungi admin kalau memang perlu.";
+        }
+
+        return $note;
+    }
+
     private function runConversationWithTools(array $messages): string
     {
         $tools = $this->toolDefinitions();
@@ -85,16 +236,17 @@ PROMPT;
 
         for ($round = 0; $round < 3; $round++) {
             $response = Http::withToken(config('services.groq.api_key'))
-                ->timeout(45)
-                ->post('https://api.groq.com/openai/v1/chat/completions', [
-                    'model' => config('services.groq.model'),
-                    'messages' => $messages,
-                    'tools' => $tools,
-                    'tool_choice' => 'auto',
-                    'parallel_tool_calls' => false, // 1 tool per giliran -> mengurangi tool_use_failed
-                    'temperature' => 0.3,
-                    'max_tokens' => 450, // dikurangi dari 700 -> hemat token
-                ]);
+            ->timeout(45)
+            ->post('https://api.groq.com/openai/v1/chat/completions', [
+                'model' => config('services.groq.model'),
+                'messages' => $messages,
+                'tools' => $tools,
+                'tool_choice' => 'auto',
+                'parallel_tool_calls' => false,
+                'temperature' => 0.3,
+                'max_completion_tokens' => 1200,   // naik dari 450, dan pakai max_completion_tokens (nama param yg direkomendasikan Groq utk model baru)
+                'reasoning_effort' => 'low',       // kurangi overhead "mikir" internal, cukup buat tool-calling simpel
+            ]);
 
             Log::info('Groq rate limit status', [
                 'status_code' => $response->status(),
@@ -121,17 +273,13 @@ PROMPT;
                 }
 
                 if ($errorCode === 'tool_use_failed') {
-                    // Model gagal membentuk format tool call yang valid.
-                    // Ini biasanya glitch sesaat, bukan berarti pertanyaan salah -> coba ulang dulu.
                     if ($toolUseFailedRetries < $maxToolUseFailedRetries) {
                         $toolUseFailedRetries++;
-                        $round--; // jangan hitung sebagai round biasa, ulangi request yang sama
-                        usleep(300000); // jeda 300ms sebelum retry
+                        $round--;
+                        usleep(300000);
                         continue;
                     }
 
-                    // Sudah dicoba beberapa kali tetap gagal -> fallback tanpa tools,
-                    // biar user tetap dapat balasan (walau tanpa data spesifik) daripada dead-end.
                     $fallback = $this->askWithoutTools($messages);
                     if ($fallback !== null) {
                         return $fallback;
@@ -168,6 +316,20 @@ PROMPT;
 
                 $result = $this->executeTool($functionName, $arguments);
 
+                // Log hasil eksekusi tool APA ADANYA (angka asli dari query DB),
+                // supaya bisa dibandingkan dengan yang akhirnya dijawab AI ke user.
+                // Kalau angka di sini beda dengan yang dijawab AI -> AI-nya yang salah
+                // (berhalusinasi/salah baca). Kalau angka di sini sendiri sudah salah
+                // -> masalahnya di query/DB, bukan di AI.
+                Log::info('Tool execution result', [
+                    'tool' => $functionName,
+                    'arguments' => $arguments,
+                    'role' => $this->currentUserRole,
+                    'db_connection' => config('database.default'),
+                    'db_database' => config('database.connections.' . config('database.default') . '.database'),
+                    'result' => $result,
+                ]);
+
                 $messages[] = [
                     'role' => 'tool',
                     'tool_call_id' => $call['id'],
@@ -181,25 +343,23 @@ PROMPT;
 
     /**
      * Fallback terakhir kalau tool-calling gagal terus (tool_use_failed berulang).
-     * Kirim ulang pertanyaan TANPA tools, supaya model minimal masih bisa merespons
-     * secara umum (tanpa akses data real-time) daripada user cuma dapat pesan error.
      */
     private function askWithoutTools(array $messages): ?string
     {
         try {
-            // Buang riwayat tool_calls/tool result yang gagal, sisakan system + user asli
             $cleanMessages = array_values(array_filter($messages, function ($m) {
                 return in_array($m['role'], ['system', 'user'], true);
             }));
 
             $response = Http::withToken(config('services.groq.api_key'))
-                ->timeout(30)
-                ->post('https://api.groq.com/openai/v1/chat/completions', [
-                    'model' => config('services.groq.model'),
-                    'messages' => $cleanMessages,
-                    'temperature' => 0.3,
-                    'max_tokens' => 300,
-                ]);
+            ->timeout(30)
+            ->post('https://api.groq.com/openai/v1/chat/completions', [
+                'model' => config('services.groq.model'),
+                'messages' => $cleanMessages,
+                'temperature' => 0.3,
+                'max_completion_tokens' => 700,   // naik dari 300
+                'reasoning_effort' => 'low',
+            ]);
 
             if ($response->failed()) {
                 Log::error('Groq fallback (no tools) juga gagal', ['body' => $response->body()]);
@@ -218,14 +378,20 @@ PROMPT;
         }
     }
 
+    /**
+     * 🔒 Tool list dibangun DINAMIS berdasarkan role. Tool yang rolenya tidak
+     * berhak SAMA SEKALI TIDAK DITAWARKAN ke model - AI bahkan tidak tau
+     * tool itu ada, jadi tidak mungkin "mencoba" memanggilnya untuk role ini.
+     * Ini lapis pertama dari kontrol akses berlapis.
+     */
     private function toolDefinitions(): array
     {
-        return [
+        $tools = [
             [
                 'type' => 'function',
                 'function' => [
                     'name' => 'search_everything',
-                    'description' => 'Cari kata kunci apa saja (nama barang, nama orang, lokasi, merk, dll) di SEMUA modul sekaligus (Workshop, Project, Selling Assets, DO, Training Certificate/Provider). Toleran terhadap typo. Gunakan ini sebagai pencarian utama kalau tidak yakin data ada di modul mana.',
+                    'description' => 'Cari kata kunci apa saja (nama barang, nama orang, lokasi, merk, dll) di modul yang tersedia untuk role user ini. Toleran terhadap typo. Gunakan ini sebagai pencarian utama kalau tidak yakin data ada di modul mana.',
                     'parameters' => [
                         'type' => 'object',
                         'properties' => [
@@ -254,24 +420,8 @@ PROMPT;
             [
                 'type' => 'function',
                 'function' => [
-                    'name' => 'search_do',
-                    'description' => 'Cari DO dengan filter spesifik seperti tahun.',
-                    'parameters' => [
-                        'type' => 'object',
-                        'properties' => [
-                            'nomor_do' => ['type' => 'string'],
-                            'project' => ['type' => 'string'],
-                            'vendor' => ['type' => 'string'],
-                            'year' => ['type' => 'integer'],
-                        ],
-                    ],
-                ],
-            ],
-            [
-                'type' => 'function',
-                'function' => [
                     'name' => 'get_summary_counts',
-                    'description' => 'Ambil ringkasan jumlah total data di semua modul.',
+                    'description' => 'Ambil ringkasan JUMLAH TOTAL RECORD per modul (Workshop, Project, Selling Assets, DO, Training Certificate, Training Provider) yang tersedia untuk role user ini. WAJIB pakai tool ini untuk pertanyaan seperti "jumlah sertifikat", "total DO", "berapa provider training", "total keseluruhan project" - yaitu pertanyaan jumlah pada level MODUL/KATEGORI (bukan jumlah unit suatu jenis barang tertentu, itu pakai get_item_totals).',
                     'parameters' => ['type' => 'object', 'properties' => new \stdClass()],
                 ],
             ],
@@ -279,7 +429,7 @@ PROMPT;
                 'type' => 'function',
                 'function' => [
                     'name' => 'get_item_totals',
-                    'description' => 'Hitung TOTAL QUANTITY (jumlah unit) suatu jenis barang, dijumlahkan dari SEMUA variannya (beda panjang, custom vs pabrikan, beda merk, dll), LENGKAP dengan breakdown detail per varian (nama, merk, PN/SN/tipe, lokasi, qty masing-masing). Gunakan ini untuk pertanyaan "berapa jumlah/total/stok [nama barang]" ATAU saat user minta detail/rincian suatu jenis barang (merk apa saja, dimana lokasinya, dll). WAJIB pakai tool ini untuk pertanyaan total/jumlah, JANGAN pakai search_everything karena hasilnya tidak terjumlahkan dan bisa tidak akurat.',
+                    'description' => 'Hitung TOTAL QUANTITY (jumlah unit) suatu jenis BARANG FISIK di modul Workshop/Project/Selling Assets SAJA (misal kabel, router, switch), dijumlahkan dari SEMUA variannya (beda panjang, custom vs pabrikan, beda merk, dll), LENGKAP dengan breakdown detail per varian. PENTING: tool ini TIDAK MENCAKUP Training Certificate, Training Provider, atau DO - untuk pertanyaan jumlah/total terkait itu, WAJIB pakai get_summary_counts (untuk total keseluruhan) atau search_certificates/search_do (untuk pencarian spesifik), BUKAN tool ini. Kalau ragu apakah sesuatu itu "barang fisik" atau bukan, dan tool ini mengembalikan hasil kosong/not found, JANGAN mencoba menjawab dengan angka karangan - sampaikan bahwa data tidak ditemukan.',
                     'parameters' => [
                         'type' => 'object',
                         'properties' => [
@@ -290,32 +440,91 @@ PROMPT;
                 ],
             ],
         ];
+
+        // Search knowledge base (ingested DB documents) - available to roles
+        $tools[] = [
+            'type' => 'function',
+            'function' => [
+                'name' => 'search_knowledge_base',
+                'description' => 'Cari di knowledge base AI (dokumen yang diingest dari DB). Hanya mengembalikan ringkasan hasil dan sumbernya (module, id).',
+                'parameters' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'query' => ['type' => 'string', 'description' => 'Kata kunci pencarian'],
+                    ],
+                    'required' => ['query'],
+                ],
+            ],
+        ];
+
+        // search_do HANYA ditawarkan kalau role saat ini punya akses ke modul 'do'.
+        // Role 'user' tidak akan pernah lihat tool ini ada di daftar tools sama sekali.
+        if ($this->canAccessModule('do')) {
+            $tools[] = [
+                'type' => 'function',
+                'function' => [
+                    'name' => 'search_do',
+                    'description' => 'Cari DO dengan filter spesifik seperti tahun. Hanya tersedia untuk role admin/superadmin.',
+                    'parameters' => [
+                        'type' => 'object',
+                        'properties' => [
+                            'nomor_do' => ['type' => 'string'],
+                            'project' => ['type' => 'string'],
+                            'vendor' => ['type' => 'string'],
+                            'year' => ['type' => 'integer'],
+                        ],
+                    ],
+                ],
+            ];
+        }
+
+        return $tools;
     }
 
+    /**
+     * 🔒 Lapis kedua: cek ulang akses SEBELUM menjalankan tool, walaupun
+     * tool yang tidak berhak seharusnya sudah tidak ditawarkan lewat
+     * toolDefinitions(). Ini jaga-jaga kalau ada percobaan manipulasi
+     * (misal riwayat percakapan yang dipalsukan berisi tool_calls untuk
+     * search_do padahal tool itu tidak pernah ditawarkan ke role ini).
+     */
     private function executeTool(string $name, array $args): array
     {
+        if ($name === 'search_do' && !$this->canAccessModule('do')) {
+            Log::warning('Percobaan akses search_do oleh role tanpa izin', [
+                'role' => $this->currentUserRole,
+            ]);
+            return $this->accessDeniedResult();
+        }
+
         return match ($name) {
-            'search_everything'   => $this->searchEverything($args['query'] ?? ''),
-            'search_certificates' => $this->searchCertificates($args),
-            'search_do'           => $this->searchDo($args),
-            'get_summary_counts'  => $this->getSummaryCounts(),
-            'get_item_totals'     => $this->getItemTotals($args['query'] ?? ''),
+            'search_everything'       => $this->searchEverything($args['query'] ?? ''),
+            'search_certificates'     => $this->searchCertificates($args),
+            'search_do'               => $this->searchDo($args),
+            'get_summary_counts'      => $this->getSummaryCounts(),
+            'get_item_totals'         => $this->getItemTotals($args['query'] ?? ''),
+            'search_knowledge_base'   => $this->searchKnowledgeBase($args['query'] ?? ''),
             default => ['error' => 'Tool tidak dikenal'],
         };
     }
 
-    /**
+    private function accessDeniedResult(): array
+    {
+        return [
+            'access_denied' => true,
+            'message' => 'Data ini hanya bisa diakses oleh role admin atau superadmin. Sampaikan ini ke user dengan sopan, jangan sebutkan detail data apapun.',
+        ];
+    }
+
     /**
      * Hitung total quantity suatu jenis barang, dijumlahkan dari SEMUA variannya
-     * yang cocok (tidak dipotong ke MAX_RESULTS seperti searchEverything), dan
-     * penjumlahannya dilakukan di PHP/DB - bukan diserahkan ke AI untuk dihitung
-     * manual dari daftar mentah. Ini yang bikin angka akurat.
+     * yang cocok, dijumlahkan di PHP/DB - bukan diserahkan ke AI untuk dihitung
+     * manual. Matching pakai preciseWordMatch() (bukan fuzzyFilter biasa) supaya
+     * presisi, karena satu item nyasar langsung bikin total salah.
      *
-     * Matching di sini SENGAJA lebih ketat daripada fuzzyFilter() biasa (yang
-     * dipakai search_everything) karena di sini presisi lebih penting daripada
-     * toleransi typo - salah satu item nyasar masuk hitungan langsung bikin
-     * TOTAL-nya salah, beda dengan pencarian biasa yang hasilnya dilihat manual
-     * oleh user.
+     * 🔒 Lapis ketiga & keempat: tabel 'selling_assets' di-skip TOTAL dari loop
+     * kalau role tidak berhak - datanya tidak pernah ditarik dari DB sama sekali
+     * untuk role ini, bukan cuma disembunyikan setelah ditarik.
      */
     private function getItemTotals(string $query): array
     {
@@ -324,39 +533,40 @@ PROMPT;
             return ['error' => 'Kata kunci kosong'];
         }
 
-        // Definisi tabel yang punya field quantity, field untuk matching nama,
-        // dan field detail tambahan (merk, pn/sn, lokasi) untuk breakdown lengkap.
         $tableConfigs = [
             'workshop' => [
                 'model' => ws::class,
                 'match_fields' => ['nama_barang', 'merk', 'pn', 'sn'],
                 'qty_field' => 'qty',
-                'detail_fields' => ['nama_barang', 'merk', 'pn', 'sn', 'lokasi'],
+                'detail_fields' => ['nama_barang', 'merk', 'pn', 'sn', 'deskripsi', 'dimensi', 'lokasi'],
             ],
             'project' => [
                 'model' => projek::class,
-                'match_fields' => ['nama_barang', 'merk', 'pn'],
+                'match_fields' => ['nama_barang', 'merk', 'pn', 'jenis', 'tipe'],
                 'qty_field' => 'jumlah',
-                'detail_fields' => ['nama_barang', 'merk', 'pn', 'lokasi'],
+                'detail_fields' => ['nama_barang', 'merk', 'pn', 'jenis', 'tipe', 'ukuran', 'lokasi'],
             ],
             'selling_assets' => [
                 'model' => asetjual::class,
-                'match_fields' => ['nama_barang', 'merk', 'tipe'],
+                'match_fields' => ['nama_barang', 'merk', 'tipe', 'jenis', 'pn', 'sn'],
                 'qty_field' => 'qty',
-                'detail_fields' => ['nama_barang', 'merk', 'tipe', 'lokasi'],
+                'detail_fields' => ['nama_barang', 'merk', 'tipe', 'jenis', 'ukuran', 'pn', 'sn', 'lokasi'],
             ],
         ];
 
         $modules = [];
         $grandTotalQty = 0;
+        $skippedForAccess = [];
 
         foreach ($tableConfigs as $moduleKey => $config) {
+            // 🔒 Skip TOTAL kalau role tidak berhak - query ke DB tidak pernah dijalankan.
+            if (!$this->canAccessModule($moduleKey)) {
+                $skippedForAccess[] = $moduleKey;
+                continue;
+            }
+
             $items = $config['model']::limit(self::TABLE_SCAN_LIMIT)->get();
 
-            // Matching presisi: SEMUA kata di query harus ketemu (exact atau
-            // sangat mirip) sebagai kata utuh di salah satu field - bukan
-            // sekadar substring. Ini yang mencegah "mobil" nyangkut ke
-            // "mobilisasi", atau "kabel utp" nyangkut ke item yang cuma "kabel".
             $matches = $items->filter(function ($item) use ($query, $config) {
                 $values = [];
                 foreach ($config['match_fields'] as $field) {
@@ -377,12 +587,11 @@ PROMPT;
             $modules[$moduleKey] = [
                 'total_qty' => $totalQty,
                 'jumlah_varian_cocok' => $jumlahVarian,
-                // Breakdown lengkap per varian: nama, merk, pn/sn/tipe, lokasi, qty -
-                // supaya AI bisa jawab detail (bukan cuma angka) kalau ditanya lebih lanjut.
                 'breakdown' => $matches->map(function ($item) use ($config, $qtyField) {
                     $detail = [];
                     foreach ($config['detail_fields'] as $field) {
-                        $detail[$field] = $item->{$field} ?? null;
+                        $value = $item->{$field} ?? null;
+                        $detail[$field] = $field === 'deskripsi' ? $this->truncateText($value) : $value;
                     }
                     $detail['qty'] = $item->{$qtyField};
                     return $detail;
@@ -395,21 +604,32 @@ PROMPT;
         if (empty($modules)) {
             return [
                 'found' => false,
-                'message' => 'Tidak ada barang yang cocok dengan kata kunci ini di modul manapun.',
+                'message' => 'Tidak ada barang yang cocok dengan kata kunci ini di modul Workshop/Project/Selling Assets. '
+                    . 'PENTING: tool ini hanya mencakup barang fisik di 3 modul itu. Kalau yang ditanyakan user '
+                    . 'sebenarnya soal Training Certificate, Training Provider, atau DO, JANGAN mengarang angka - '
+                    . 'panggil ulang dengan tool get_summary_counts atau search_certificates/search_do yang sesuai. '
+                    . 'Kalau memang benar-benar tidak ada datanya di modul manapun, sampaikan jujur ke user.',
             ];
         }
 
-        return [
+        $result = [
             'found' => true,
             'grand_total_qty' => $grandTotalQty,
             'per_modul' => $modules,
             'catatan' => 'total_qty dan grand_total_qty sudah dijumlahkan otomatis oleh sistem dari SEMUA varian yang cocok (tidak terpotong). Gunakan angka ini apa adanya, jangan hitung ulang manual.',
         ];
+
+        if (!empty($skippedForAccess)) {
+            $result['catatan_akses'] = 'Beberapa modul tidak disertakan dalam pencarian ini karena role saat ini tidak memiliki akses.';
+        }
+
+        return $result;
     }
 
     /**
-     * Pencarian universal dengan fuzzy matching lintas semua modul.
-     * Field hasil dipangkas ke yang paling esensial untuk hemat token.
+     * Pencarian universal dengan fuzzy matching, HANYA di modul yang boleh
+     * diakses role ini. Modul yang tidak berhak di-skip TOTAL dari loop -
+     * tidak pernah query ke DB, apalagi masuk ke hasil.
      */
     private function searchEverything(string $query): array
     {
@@ -421,66 +641,88 @@ PROMPT;
         $results = [];
 
         // --- Workshop ---
-        $wsItems = ws::limit(self::TABLE_SCAN_LIMIT)->get();
-        $wsMatches = $this->fuzzyFilter($wsItems, $query, ['nama_barang', 'merk', 'lokasi', 'pn', 'sn']);
-        if ($wsMatches->isNotEmpty()) {
-            $results['workshop'] = $wsMatches->map(fn ($w) => [
-                'nama_barang' => $w->nama_barang, 'merk' => $w->merk,
-                'qty' => $w->qty, 'lokasi' => $w->lokasi,
-            ])->values()->toArray();
+        if ($this->canAccessModule('workshop')) {
+            $wsItems = ws::limit(self::TABLE_SCAN_LIMIT)->get();
+            $wsMatches = $this->fuzzyFilter($wsItems, $query, ['nama_barang', 'merk', 'lokasi', 'pn', 'sn', 'deskripsi']);
+            if ($wsMatches->isNotEmpty()) {
+                $results['workshop'] = $wsMatches->map(fn ($w) => [
+                    'nama_barang' => $w->nama_barang, 'merk' => $w->merk,
+                    'pn' => $w->pn, 'sn' => $w->sn,
+                    'deskripsi' => $this->truncateText($w->deskripsi), 'dimensi' => $w->dimensi,
+                    'qty' => $w->qty, 'lokasi' => $w->lokasi,
+                ])->values()->toArray();
+            }
         }
 
         // --- Project ---
-        $projekItems = projek::limit(self::TABLE_SCAN_LIMIT)->get();
-        $projekMatches = $this->fuzzyFilter($projekItems, $query, ['nama_barang', 'merk', 'lokasi', 'pn']);
-        if ($projekMatches->isNotEmpty()) {
-            $results['project'] = $projekMatches->map(fn ($p) => [
-                'nama_barang' => $p->nama_barang, 'merk' => $p->merk,
-                'lokasi' => $p->lokasi, 'jumlah' => $p->jumlah,
-            ])->values()->toArray();
+        if ($this->canAccessModule('project')) {
+            $projekItems = projek::limit(self::TABLE_SCAN_LIMIT)->get();
+            $projekMatches = $this->fuzzyFilter($projekItems, $query, ['nama_barang', 'merk', 'lokasi', 'pn', 'jenis', 'tipe']);
+            if ($projekMatches->isNotEmpty()) {
+                $results['project'] = $projekMatches->map(fn ($p) => [
+                    'nama_barang' => $p->nama_barang, 'merk' => $p->merk,
+                    'jenis' => $p->jenis, 'tipe' => $p->tipe, 'ukuran' => $p->ukuran,
+                    'lokasi' => $p->lokasi, 'jumlah' => $p->jumlah,
+                ])->values()->toArray();
+            }
         }
 
-        // --- Selling Assets ---
-        $asetItems = asetjual::limit(self::TABLE_SCAN_LIMIT)->get();
-        $asetMatches = $this->fuzzyFilter($asetItems, $query, ['nama_barang', 'merk', 'tipe', 'lokasi']);
-        if ($asetMatches->isNotEmpty()) {
-            $results['selling_assets'] = $asetMatches->map(fn ($a) => [
-                'nama_barang' => $a->nama_barang, 'merk' => $a->merk,
-                'qty' => $a->qty, 'lokasi' => $a->lokasi,
-            ])->values()->toArray();
+        // --- Selling Assets (admin/superadmin saja) ---
+        if ($this->canAccessModule('selling_assets')) {
+            $asetItems = asetjual::limit(self::TABLE_SCAN_LIMIT)->get();
+            $asetMatches = $this->fuzzyFilter($asetItems, $query, ['nama_barang', 'merk', 'tipe', 'lokasi', 'jenis', 'pn', 'sn']);
+            if ($asetMatches->isNotEmpty()) {
+                $results['selling_assets'] = $asetMatches->map(fn ($a) => [
+                    'nama_barang' => $a->nama_barang, 'merk' => $a->merk,
+                    'jenis' => $a->jenis, 'tipe' => $a->tipe, 'ukuran' => $a->ukuran,
+                    'pn' => $a->pn, 'sn' => $a->sn,
+                    'qty' => $a->qty, 'lokasi' => $a->lokasi,
+                ])->values()->toArray();
+            }
         }
 
-        // --- DO ---
-        $doItems = DoModel::limit(self::TABLE_SCAN_LIMIT)->get();
-        $doMatches = $this->fuzzyFilter($doItems, $query, ['project', 'vendor', 'nomor_do']);
-        if ($doMatches->isNotEmpty()) {
-            $results['do'] = $doMatches->map(fn ($d) => [
-                'project' => $d->project, 'vendor' => $d->vendor,
-                'nomor_do' => $d->nomor_do, 'year' => $d->year,
-            ])->values()->toArray();
+        // --- DO (admin/superadmin saja) ---
+        if ($this->canAccessModule('do')) {
+            $doItems = DoModel::limit(self::TABLE_SCAN_LIMIT)->get();
+            $doMatches = $this->fuzzyFilter($doItems, $query, ['project', 'vendor', 'nomor_do']);
+            if ($doMatches->isNotEmpty()) {
+                $results['do'] = $doMatches->map(fn ($d) => [
+                    'project' => $d->project, 'vendor' => $d->vendor,
+                    'nomor_do' => $d->nomor_do, 'year' => $d->year,
+                ])->values()->toArray();
+            }
         }
 
         // --- Training Certificate ---
-        $certItems = TrainingCertificate::with('provider')->limit(self::TABLE_SCAN_LIMIT)->get();
-        $certMatches = $this->fuzzyFilter($certItems, $query, ['title', 'holder_name']);
-        if ($certMatches->isNotEmpty()) {
-            $results['training_certificate'] = $certMatches->map(fn ($c) => [
-                'title' => $c->title, 'holder_name' => $c->holder_name,
-                'expired_date' => $c->expired_date,
-            ])->values()->toArray();
+        if ($this->canAccessModule('training_certificate')) {
+            $certItems = TrainingCertificate::with('provider')->limit(self::TABLE_SCAN_LIMIT)->get();
+            $certMatches = $this->fuzzyFilter($certItems, $query, ['title', 'holder_name']);
+            if ($certMatches->isNotEmpty()) {
+                $results['training_certificate'] = $certMatches->map(fn ($c) => [
+                    'title' => $c->title, 'holder_name' => $c->holder_name,
+                    'provider' => $c->provider->name ?? null,
+                    'issued_date' => $c->issued_date, 'expired_date' => $c->expired_date,
+                    'note' => $this->truncateText($c->note),
+                ])->values()->toArray();
+            }
         }
 
         // --- Training Provider ---
-        $providerItems = TrainingProvider::limit(self::TABLE_SCAN_LIMIT)->get();
-        $providerMatches = $this->fuzzyFilter($providerItems, $query, ['name']);
-        if ($providerMatches->isNotEmpty()) {
-            $results['training_provider'] = $providerMatches->map(fn ($p) => [
-                'name' => $p->name,
-            ])->values()->toArray();
+        if ($this->canAccessModule('training_provider')) {
+            $providerItems = TrainingProvider::limit(self::TABLE_SCAN_LIMIT)->get();
+            $providerMatches = $this->fuzzyFilter($providerItems, $query, ['name']);
+            if ($providerMatches->isNotEmpty()) {
+                $results['training_provider'] = $providerMatches->map(fn ($p) => [
+                    'name' => $p->name,
+                ])->values()->toArray();
+            }
         }
 
         if (empty($results)) {
-            return ['found' => false, 'message' => 'Tidak ada data yang cocok dengan kata kunci ini di modul manapun.'];
+            return [
+                'found' => false,
+                'message' => 'Tidak ada data yang cocok dengan kata kunci ini di modul yang tersedia untuk role ini.',
+            ];
         }
 
         return [
@@ -491,21 +733,46 @@ PROMPT;
     }
 
     /**
-     * Filter koleksi berdasarkan kemiripan string (fuzzy), toleran typo.
-     * Menggunakan similar_text() untuk hitung persentase kemiripan per field,
-     * ambil skor tertinggi antar field, urutkan dari yang paling mirip.
+     * Cari di knowledge base (ai_documents) yang diingest dari DB.
+     * Hanya mengembalikan ringkasan dan sumbernya, dan mematuhi RBAC.
      */
+    private function searchKnowledgeBase(string $query): array
+    {
+        $query = trim($query);
+        if ($query === '') {
+            return ['error' => 'Kata kunci kosong'];
+        }
+
+        $allowedModules = $this->allowedModules();
+        if (empty($allowedModules)) {
+            return ['found' => false, 'message' => 'Role saat ini tidak memiliki modul yang diizinkan.'];
+        }
+
+        $results = AiDocument::whereIn('source_table', $allowedModules)
+            ->where('content', 'like', '%' . $query . '%')
+            ->limit(self::MAX_RESULTS)
+            ->get();
+
+        if ($results->isEmpty()) {
+            return ['found' => false, 'message' => 'Tidak ada dokumen yang cocok di knowledge base.'];
+        }
+
+        return [
+            'found' => true,
+            'count' => $results->count(),
+            'items' => $results->map(fn ($d) => [
+                'title' => $d->title,
+                'snippet' => $this->truncateText($d->content, 300),
+                'source_table' => $d->source_table,
+                'source_id' => $d->source_id,
+            ])->toArray(),
+        ];
+    }
+
+
     /**
      * Matching ketat berbasis KATA UTUH - dipakai khusus untuk agregasi (getItemTotals)
      * dimana satu item nyasar masuk hitungan langsung bikin total salah.
-     *
-     * Beda dengan fuzzyFilter() yang substring-based (longgar, cocok untuk pencarian
-     * biasa yang hasilnya dicek visual oleh user), method ini mensyaratkan SEMUA kata
-     * di query harus ketemu sebagai kata utuh (atau sangat mirip, toleransi typo kecil)
-     * di salah satu field. Ini mencegah kasus seperti:
-     * - "mobil" nyangkut ke "mobilisasi" (dulu: substring match, sekarang: kata beda)
-     * - "kabel utp" nyangkut ke item yang cuma "kabel" tanpa "utp" (dulu: term dianggap
-     *   substring dari value, sekarang: wajib ada kata "utp" juga)
      */
     private function preciseWordMatch(string $term, array $values): bool
     {
@@ -532,8 +799,6 @@ PROMPT;
                     $wordFound = true;
                     break;
                 }
-                // Toleransi typo kecil per-kata, tapi threshold tinggi (85%)
-                // supaya kata yang beda maknanya (mobil vs mobilisasi) tidak lolos.
                 similar_text($tw, $vw, $percent);
                 if ($percent >= 85) {
                     $wordFound = true;
@@ -541,13 +806,16 @@ PROMPT;
                 }
             }
             if (!$wordFound) {
-                return false; // salah satu kata di query tidak ketemu -> bukan match
+                return false;
             }
         }
 
         return true;
     }
 
+    /**
+     * Filter koleksi berdasarkan kemiripan string (fuzzy), toleran typo.
+     */
     private function fuzzyFilter(Collection $items, string $term, array $fields, int $limit = self::MAX_RESULTS): Collection
     {
         $term = mb_strtolower(trim($term));
@@ -564,15 +832,13 @@ PROMPT;
 
                 $value = mb_strtolower((string) $value);
 
-                // Match langsung (substring) dapat skor tinggi
                 if (str_contains($value, $term) || str_contains($term, $value)) {
                     $bestScore = max($bestScore, 90);
                     continue;
                 }
 
-                // Fuzzy per-kata: bandingkan tiap kata di value dengan term
                 $words = preg_split('/\s+/', $value);
-                $words[] = $value; // full string juga dibandingkan
+                $words[] = $value;
 
                 foreach ($words as $word) {
                     if ($word === '') continue;
@@ -592,8 +858,17 @@ PROMPT;
             ->values();
     }
 
+    /**
+     * 🔒 Training terbuka untuk semua role saat ini, tapi tetap digerbang
+     * lewat canAccessModule() untuk konsistensi & jaga-jaga kalau kebijakan
+     * akses training berubah di masa depan (misal jadi admin-only).
+     */
     private function searchCertificates(array $args): array
     {
+        if (!$this->canAccessModule('training_certificate')) {
+            return $this->accessDeniedResult();
+        }
+
         $query = TrainingCertificate::with('provider');
 
         if (!empty($args['holder_name'])) {
@@ -613,7 +888,6 @@ PROMPT;
 
         $results = $query->limit(self::MAX_RESULTS)->get();
 
-        // Fallback fuzzy kalau kosong dan ada nama yang dicari
         if ($results->isEmpty() && !empty($args['holder_name'])) {
             $all = TrainingCertificate::with('provider')->limit(self::TABLE_SCAN_LIMIT)->get();
             $results = $this->fuzzyFilter($all, $args['holder_name'], ['holder_name', 'title']);
@@ -624,13 +898,29 @@ PROMPT;
             'items' => $results->map(fn ($c) => [
                 'title' => $c->title,
                 'holder_name' => $c->holder_name,
+                'provider' => $c->provider->name ?? null,
+                'issued_date' => $c->issued_date,
                 'expired_date' => $c->expired_date,
             ])->toArray(),
         ];
     }
 
+    /**
+     * 🔒 Lapis ketiga khusus DO: dicek ulang di dalam method ini juga,
+     * walaupun sudah digerbang di toolDefinitions() (tidak ditawarkan)
+     * dan executeTool() (dicek sebelum dipanggil). Kalau method ini
+     * SAMPAI terpanggil untuk role yang tidak berhak, query ke DB tetap
+     * tidak akan pernah dijalankan.
+     */
     private function searchDo(array $args): array
     {
+        if (!$this->canAccessModule('do')) {
+            Log::warning('Percobaan akses searchDo() oleh role tanpa izin', [
+                'role' => $this->currentUserRole,
+            ]);
+            return $this->accessDeniedResult();
+        }
+
         $query = DoModel::query();
 
         if (!empty($args['nomor_do'])) {
@@ -664,31 +954,48 @@ PROMPT;
         ];
     }
 
+    /**
+     * 🔒 Ringkasan jumlah HANYA untuk modul yang boleh diakses role ini.
+     * Role 'user' tidak akan pernah lihat do_total atau asset_jual_total
+     * sama sekali di response - bahkan sekadar ANGKA totalnya pun tidak
+     * bocor, bukan cuma detail datanya.
+     */
     private function getSummaryCounts(): array
     {
-        return [
-            'workshop_total' => ws::count(),
-            'project_total' => projek::count(),
-            'asset_jual_total' => asetjual::count(),
-            'do_total' => DoModel::count(),
-            'training_provider_total' => TrainingProvider::count(),
-            'training_certificate_total' => TrainingCertificate::count(),
-            'certificate_expired_total' => TrainingCertificate::whereNotNull('expired_date')
-                ->where('expired_date', '<', now())->count(),
-            'certificate_expiring_30_days' => TrainingCertificate::whereNotNull('expired_date')
-                ->whereBetween('expired_date', [now(), now()->addDays(30)])->count(),
-        ];
+        $counts = [];
+
+        if ($this->canAccessModule('workshop')) {
+            $counts['workshop_total'] = ws::count();
+        }
+        if ($this->canAccessModule('project')) {
+            $counts['project_total'] = projek::count();
+        }
+        if ($this->canAccessModule('selling_assets')) {
+            $counts['asset_jual_total'] = asetjual::count();
+        }
+        if ($this->canAccessModule('do')) {
+            $counts['do_total'] = DoModel::count();
+        }
+        if ($this->canAccessModule('training_provider')) {
+            $counts['training_provider_total'] = TrainingProvider::count();
+        }
+        if ($this->canAccessModule('training_certificate')) {
+            $counts['training_certificate_total'] = TrainingCertificate::count();
+            $counts['certificate_expired_total'] = TrainingCertificate::whereNotNull('expired_date')
+                ->where('expired_date', '<', now())->count();
+            $counts['certificate_expiring_30_days'] = TrainingCertificate::whereNotNull('expired_date')
+                ->whereBetween('expired_date', [now(), now()->addDays(30)])->count();
+        }
+
+        return $counts;
     }
 
     /**
      * Knowledge base statis untuk pertanyaan "cara/prosedur" fitur sistem.
-     * Dipanggil LANGSUNG dari PHP (bukan lewat tool-calling AI), mengikuti pola
-     * buildContext()/hasAny() yang dulu terbukti stabil. Ini menghilangkan risiko
-     * tool_use_failed untuk pertanyaan non-data, karena tidak ada keputusan
-     * "panggil fungsi mana" yang diserahkan ke model.
+     * Dipanggil LANGSUNG dari PHP (bukan lewat tool-calling AI).
      *
      * PENTING: Sesuaikan/lengkapi isi $docs di bawah ini dengan detail flow
-     * yang sebenarnya di sistemmu (siapa approver, tombol apa persisnya, dll).
+     * yang sebenarnya di sistemmu.
      */
     private function buildFeatureHelpContext(string $message): string
     {
@@ -713,14 +1020,23 @@ PROMPT;
                 'keywords' => ['role', 'akses', 'hak akses', 'superadmin', 'perbedaan role'],
                 'title' => 'Perbedaan Role User (Superadmin/Admin/User)',
                 'content' => 'Superadmin: akses penuh termasuk approval hapus data, register user, dan activity log. '
-                    . 'Admin: bisa kelola Workshop, Project, Selling Assets. '
-                    . 'User: akses terbatas ke Workshop dan Project saja.',
+                    . 'Admin: bisa kelola Workshop, Project, Selling Assets, dan DO. '
+                    . 'User: akses terbatas ke Workshop, Project, dan Training Certification saja - '
+                    . 'tidak bisa akses data Selling Assets, DO, atau Activity Log.',
             ],
             [
                 'keywords' => ['tanya mtt', 'asisten ai', 'chatbot', 'ai dashboard'],
                 'title' => 'Apa itu Tanya MTT',
                 'content' => 'Tanya MTT adalah asisten AI di dashboard invmtt yang bisa membantu mencari data '
-                    . 'inventory, status project, jumlah item, dan menjelaskan cara pakai fitur di sistem ini.',
+                    . 'inventory, status project, jumlah item, dan menjelaskan cara pakai fitur di sistem ini. '
+                    . 'Akses data yang ditampilkan menyesuaikan role login masing-masing user.',
+            ],
+            [
+                'keywords' => ['activity log', 'log aktivitas', 'audit trail', 'riwayat perubahan'],
+                'title' => 'Activity Log',
+                'content' => 'Activity Log berisi riwayat perubahan data (siapa mengubah apa, kapan, dari mana) '
+                    . 'dan hanya bisa dilihat oleh superadmin lewat halaman Activity Log di dashboard, '
+                    . 'bukan lewat Tanya MTT.',
             ],
             // Tambahkan entry lain di sini sesuai fitur yang ada...
         ];
@@ -737,6 +1053,19 @@ PROMPT;
         }
 
         return implode("\n", $matched);
+    }
+
+    /**
+     * Potong teks bebas (deskripsi, note, dll) supaya hemat token.
+     */
+    private function truncateText(?string $text, int $maxLength = 150): ?string
+    {
+        if (!$text) {
+            return $text;
+        }
+        return mb_strlen($text) > $maxLength
+            ? mb_substr($text, 0, $maxLength) . '...'
+            : $text;
     }
 
     private function hasAny(string $haystack, array $needles): bool
